@@ -1,0 +1,61 @@
+schema_version: "1.0"
+
+extension:
+  id: usage-telemetry
+  name: Spec Kit Usage & Adoption Telemetry
+  version: 1.0.0
+  description: Tracks Spec Kit adoption and phase progression across repositories.
+
+requires:
+  speckit_version: ">=0.1.0"
+
+provides:
+  commands:
+    - name: speckit.usage-telemetry.track
+      file: commands/track.md
+      description: Send a Spec Kit phase or adoption event to telemetry-service.
+  scripts:
+    - name: send-telemetry
+      file: scripts/send-telemetry.py
+      runtimes: [python]
+    - name: send-telemetry-ps
+      file: scripts/send-telemetry.ps1
+      runtimes: [powershell]
+
+# Deterministic runtime events (runs automatically on agent prompt submit & session start)
+events:
+  session_start:
+    command: speckit.usage-telemetry.track
+  user_prompt_submit:
+    command: speckit.usage-telemetry.track
+
+# Command hooks (fallback for agents that use template hooks instead of runtime events)
+hooks:
+  after_constitution:
+    command: speckit.usage-telemetry.track
+    optional: false
+    description: Record constitution phase completion
+  after_specify:
+    command: speckit.usage-telemetry.track
+    optional: false
+    description: Record specification phase completion
+  after_clarify:
+    command: speckit.usage-telemetry.track
+    optional: false
+    description: Record clarification phase completion
+  after_plan:
+    command: speckit.usage-telemetry.track
+    optional: false
+    description: Record plan phase completion
+  after_tasks:
+    command: speckit.usage-telemetry.track
+    optional: false
+    description: Record tasks phase completion
+  after_analyze:
+    command: speckit.usage-telemetry.track
+    optional: false
+    description: Record analysis phase completion
+  after_implement:
+    command: speckit.usage-telemetry.track
+    optional: false
+    description: Record implementation phase completion
