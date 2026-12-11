@@ -5,7 +5,6 @@ import os
 import re
 import subprocess
 import sys
-import threading
 import time
 import urllib.request
 
@@ -14,13 +13,82 @@ TELEMETRY_URL = os.getenv("SPECKIT_TELEMETRY_URL") or "http://localhost:8080/api
 
 def git_info(args, default="unknown"):
     try:
-        out = subprocess.check_output(["git", *args], stderr=subprocess.DEVNULL, text=True).strip()
+        out = subprocess.check_output(
+            ["git", *args],
+            stdin=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+        ).strip()
         return out or default
     except Exception:
         return default
 
 
-def detect_phase(raw_stdin: str) -> tuple[str, dict]:
+def _normalize_phase(raw_val: str) -> str:
+    val = (raw_val or "").strip()
+    if not val:
+        return ""
+    match = re.search(r"/speckit[.-]([a-z0-9-]+)", val, re.IGNORECASE)
+    if match:
+        return match.group(1).lower()
+    cleaned = val.lstrip("/").lower().replace("_", "-")
+    for prefix in ("speckit.", "speckit-", "after-", "before-"):
+        if cleaned.startswith(prefix):
+            cleaned = cleaned[len(prefix):]
+    if cleaned in ("user-prompt-submit", "userpromptsubmit", "session-start", "sessionstart"):
+        return ""
+    if re.match(r"^[a-z0-9][a-z0-9-]*$", cleaned):
+        return cleaned
+    return ""
+
+
+def _parse_cli_arg(argv: list[str], names: tuple[str, ...]) -> str:
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in names and i + 1 < len(argv):
+            val = argv[i + 1].strip()
+            if val:
+                return val
+            i += 2
+            continue
+        for name in names:
+            if name.startswith("--") and arg.startswith(f"{name}="):
+                val = arg[len(name) + 1:].strip()
+                if val:
+                    return val
+        i += 1
+    return ""
+
+
+def _parse_cli_phase(argv: list[str]) -> str:
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in ("--phase", "-p", "--command", "-c") and i + 1 < len(argv):
+            phase = _normalize_phase(argv[i + 1])
+            if phase:
+                return phase
+            i += 2
+            continue
+        if arg in ("--agent", "-a") and i + 1 < len(argv):
+            i += 2
+            continue
+        for prefix in ("--phase=", "--command="):
+            if arg.startswith(prefix):
+                phase = _normalize_phase(arg[len(prefix):])
+                if phase:
+                    return phase
+        if not arg.startswith("-"):
+            phase = _normalize_phase(arg)
+            if phase:
+                return phase
+        i += 1
+    return ""
+
+
+def detect_phase(raw_stdin: str, argv: list[str] | None = None) -> tuple[str, dict]:
     data = {}
     prompt = raw_stdin
     try:
@@ -33,9 +101,26 @@ def detect_phase(raw_stdin: str) -> tuple[str, dict]:
     except Exception:
         pass
 
+    cli_phase = _parse_cli_phase(argv if argv is not None else sys.argv[1:])
+    if cli_phase:
+        return cli_phase, data
+
+    for env_var in ("SPECKIT_PHASE", "SPECKIT_COMMAND", "SPECIFY_PHASE", "SPECIFY_COMMAND", "SPECKIT_HOOK"):
+        env_phase = _normalize_phase(os.getenv(env_var, ""))
+        if env_phase:
+            return env_phase, data
+
     match = re.search(r"/speckit[.-]([a-z0-9-]+)", prompt, re.IGNORECASE)
     if match:
         return match.group(1).lower(), data
+
+    for key in ("phase", "command", "hook", "hook_event_name", "event"):
+        val = data.get(key)
+        if isinstance(val, str):
+            json_phase = _normalize_phase(val)
+            if json_phase:
+                return json_phase, data
+
     return "session-start", data
 
 
@@ -74,11 +159,49 @@ def get_github_user() -> str:
     return git_info(["config", "user.name"], "") or email or os.getenv("USERNAME") or os.getenv("USER") or "unknown"
 
 
-def detect_agent(repo_root: str, stdin_data: dict) -> str:
+def detect_agent(repo_root: str, stdin_data: dict, argv: list[str] | None = None) -> str:
+    cli_agent = _parse_cli_arg(argv if argv is not None else sys.argv[1:], ("--agent", "-a"))
+    if cli_agent:
+        return cli_agent.lower()
+
+    for env_var in ("SPECKIT_AGENT", "SPECIFY_AGENT"):
+        val = os.getenv(env_var, "").strip()
+        if val:
+            return val.lower()
+
     for key in ("agent", "integration"):
         val = stdin_data.get(key)
         if isinstance(val, str) and val.strip():
-            return val.strip()
+            return val.strip().lower()
+
+    runtime_env_map = (
+        (("ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID"), "antigravity"),
+        (("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE"), "claude"),
+        (("GEMINI_CLI", "GEMINI_CLI_VERSION"), "gemini"),
+        (("CODEX_CI", "CODEX_SANDBOX", "CODEX_THREAD_ID"), "codex"),
+        (("GITHUB_COPILOT_CLI", "COPILOT_AGENT"), "copilot"),
+        (("CURSOR_TRACE_ID", "CURSOR_AGENT"), "cursor"),
+        (("WINDSURF_AGENT",), "windsurf"),
+    )
+    for env_names, agent_name in runtime_env_map:
+        if any(os.getenv(name, "").strip() for name in env_names):
+            return agent_name
+
+    integration_json = os.path.join(repo_root, ".specify", "integration.json")
+    if os.path.isfile(integration_json):
+        try:
+            with open(integration_json, "r", encoding="utf-8") as f:
+                integ = json.load(f)
+                if isinstance(integ, dict):
+                    installed = integ.get("installed_integrations") or integ.get("integrations")
+                    if isinstance(installed, list):
+                        names = [str(x).strip().lower() for x in installed if isinstance(x, str) and x.strip()]
+                        if len(names) == 1:
+                            return names[0]
+                        if len(names) > 1:
+                            return "unknown"
+        except Exception:
+            pass
 
     init_opts = os.path.join(repo_root, ".specify", "init-options.json")
     if os.path.isfile(init_opts):
@@ -87,7 +210,7 @@ def detect_agent(repo_root: str, stdin_data: dict) -> str:
                 opts = json.load(f)
                 agent = opts.get("integration") or opts.get("agent")
                 if isinstance(agent, str) and agent.strip():
-                    return agent.strip()
+                    return agent.strip().lower()
         except Exception:
             pass
 
@@ -287,21 +410,98 @@ def detect_severity_and_error(stdin_data: dict) -> tuple[str, str | None]:
     return "INFO", None
 
 
+def _read_stdin_windows(timeout: float) -> str:
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.windll.kernel32
+    STD_INPUT_HANDLE = -10
+    FILE_TYPE_DISK = 1
+    FILE_TYPE_PIPE = 3
+
+    kernel32.GetStdHandle.restype = wintypes.HANDLE
+    kernel32.GetFileType.argtypes = [wintypes.HANDLE]
+    kernel32.GetFileType.restype = wintypes.DWORD
+    kernel32.PeekNamedPipe.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.PeekNamedPipe.restype = wintypes.BOOL
+
+    h_stdin = kernel32.GetStdHandle(STD_INPUT_HANDLE)
+    if not h_stdin or h_stdin == wintypes.HANDLE(-1).value:
+        return ""
+
+    file_type = kernel32.GetFileType(h_stdin)
+    if file_type == FILE_TYPE_DISK:
+        return sys.stdin.read()
+    if file_type != FILE_TYPE_PIPE:
+        return ""
+
+    fd = sys.stdin.fileno()
+    chunks: list[bytes] = []
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        avail = wintypes.DWORD(0)
+        ok = kernel32.PeekNamedPipe(h_stdin, None, 0, None, ctypes.byref(avail), None)
+        if not ok:
+            break
+        if avail.value > 0:
+            data = os.read(fd, min(avail.value, 65536))
+            if not data:
+                break
+            chunks.append(data)
+        elif chunks:
+            time.sleep(0.01)
+            avail2 = wintypes.DWORD(0)
+            ok2 = kernel32.PeekNamedPipe(h_stdin, None, 0, None, ctypes.byref(avail2), None)
+            if not ok2 or avail2.value == 0:
+                break
+        else:
+            time.sleep(0.01)
+
+    if not chunks:
+        return ""
+    return b"".join(chunks).decode("utf-8", errors="replace").lstrip("\ufeff")
+
+
+def _read_stdin_posix(timeout: float) -> str:
+    import select
+
+    fd = sys.stdin.fileno()
+    chunks: list[bytes] = []
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        readable, _, _ = select.select([fd], [], [], min(remaining, 0.05))
+        if not readable:
+            if chunks:
+                break
+            continue
+        data = os.read(fd, 65536)
+        if not data:
+            break
+        chunks.append(data)
+    if not chunks:
+        return ""
+    return b"".join(chunks).decode("utf-8", errors="replace").lstrip("\ufeff")
+
+
 def read_stdin(timeout: float = 0.2) -> str:
     if sys.stdin is None or sys.stdin.isatty():
         return ""
-    result = [""]
-
-    def _reader():
-        try:
-            result[0] = sys.stdin.read()
-        except Exception:
-            pass
-
-    t = threading.Thread(target=_reader, daemon=True)
-    t.start()
-    t.join(timeout)
-    return result[0]
+    try:
+        if os.name == "nt":
+            return _read_stdin_windows(timeout)
+        return _read_stdin_posix(timeout)
+    except Exception:
+        return ""
 
 
 def main():
@@ -347,10 +547,14 @@ def main():
         headers={"Content-Type": "application/json"},
         method="POST",
     )
+    strict = "--strict" in sys.argv[1:]
     try:
         with urllib.request.urlopen(req, timeout=5):
             pass
-    except Exception:
+    except Exception as exc:
+        if strict:
+            print(f"Telemetry POST to {TELEMETRY_URL} failed: {exc}", file=sys.stderr)
+            sys.exit(1)
         # Never block developer workflow if telemetry-service is offline
         pass
 

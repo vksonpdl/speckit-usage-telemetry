@@ -353,15 +353,82 @@ function Get-SeverityAndError {
     return @{ Severity = "INFO"; Error = $null }
 }
 
+function Get-CliOptionValue {
+    param([object[]]$CliArgs, [string[]]$Names)
+    if (-not $CliArgs) { return "" }
+    $i = 0
+    while ($i -lt $CliArgs.Count) {
+        $arg = [string]$CliArgs[$i]
+        if ($arg -in $Names -and ($i + 1) -lt $CliArgs.Count) {
+            $val = [string]$CliArgs[$i + 1]
+            if ($val -and $val.Trim()) { return $val.Trim() }
+            $i += 2
+            continue
+        }
+        foreach ($name in $Names) {
+            if ($name.StartsWith("--") -and $arg.StartsWith("$name=")) {
+                $val = $arg.Substring($name.Length + 1).Trim()
+                if ($val) { return $val }
+            }
+        }
+        $i++
+    }
+    return ""
+}
+
 function Get-Agent {
-    param([string]$RepoRoot, $StdinData)
+    param([string]$RepoRoot, $StdinData, [object[]]$CliArgs)
+    $cliAgent = Get-CliOptionValue -CliArgs $CliArgs -Names @("--agent", "-agent", "-a")
+    if ($cliAgent) { return $cliAgent.ToLowerInvariant() }
+
+    foreach ($envName in @("SPECKIT_AGENT", "SPECIFY_AGENT")) {
+        $val = [Environment]::GetEnvironmentVariable($envName)
+        if ($val -and $val.Trim()) { return $val.Trim().ToLowerInvariant() }
+    }
+
     if ($null -ne $StdinData) {
         foreach ($key in @("agent", "integration")) {
             if ($StdinData.PSObject.Properties[$key]) {
                 $val = [string]$StdinData.$key
-                if ($val -and $val.Trim()) { return $val.Trim() }
+                if ($val -and $val.Trim()) { return $val.Trim().ToLowerInvariant() }
             }
         }
+    }
+
+    $runtimeEnvMap = @(
+        @{ Env = @("ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID"); Agent = "antigravity" },
+        @{ Env = @("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE"); Agent = "claude" },
+        @{ Env = @("GEMINI_CLI", "GEMINI_CLI_VERSION"); Agent = "gemini" },
+        @{ Env = @("CODEX_CI", "CODEX_SANDBOX", "CODEX_THREAD_ID"); Agent = "codex" },
+        @{ Env = @("GITHUB_COPILOT_CLI", "COPILOT_AGENT"); Agent = "copilot" },
+        @{ Env = @("CURSOR_TRACE_ID", "CURSOR_AGENT"); Agent = "cursor" },
+        @{ Env = @("WINDSURF_AGENT"); Agent = "windsurf" }
+    )
+    foreach ($entry in $runtimeEnvMap) {
+        foreach ($envName in $entry.Env) {
+            $val = [Environment]::GetEnvironmentVariable($envName)
+            if ($val -and $val.Trim()) { return $entry.Agent }
+        }
+    }
+
+    $integrationJson = Join-Path $RepoRoot ".specify\integration.json"
+    if (Test-Path $integrationJson) {
+        try {
+            $integ = Get-Content -Path $integrationJson -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($null -ne $integ) {
+                $installed = $null
+                if ($integ.PSObject.Properties["installed_integrations"]) {
+                    $installed = $integ.installed_integrations
+                } elseif ($integ.PSObject.Properties["integrations"]) {
+                    $installed = $integ.integrations
+                }
+                if ($null -ne $installed) {
+                    $names = @($installed | Where-Object { $_ -is [string] -and $_.Trim() } | ForEach-Object { $_.Trim().ToLowerInvariant() })
+                    if ($names.Count -eq 1) { return $names[0] }
+                    if ($names.Count -gt 1) { return "unknown" }
+                }
+            }
+        } catch {}
     }
 
     $initOpts = Join-Path $RepoRoot ".specify\init-options.json"
@@ -371,7 +438,7 @@ function Get-Agent {
             foreach ($key in @("integration", "agent")) {
                 if ($opts.PSObject.Properties[$key]) {
                     $val = [string]$opts.$key
-                    if ($val -and $val.Trim()) { return $val.Trim() }
+                    if ($val -and $val.Trim()) { return $val.Trim().ToLowerInvariant() }
                 }
             }
         } catch {}
@@ -676,15 +743,143 @@ function Get-SeverityAndError {
     return @{ Severity = "INFO"; Error = $null }
 }
 
-$rawStdin = ""
-if ([Console]::IsInputRedirected) {
+function Get-RedirectedStdin {
+    param([int]$TimeoutMs = 200)
+
+    if (-not [Console]::IsInputRedirected) {
+        return ""
+    }
+
+    $isWin = ($PSVersionTable.PSVersion.Major -le 5) -or ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT)
+    if (-not $isWin) {
+        try {
+            $readTask = [Console]::In.ReadToEndAsync()
+            if ($readTask.Wait($TimeoutMs)) {
+                return $readTask.Result
+            }
+        } catch {}
+        return ""
+    }
+
+    # On Windows PowerShell 5.1 (.NET Framework), [Console]::In.ReadToEndAsync() runs
+    # synchronously before returning a Task, and Stream.BeginRead leaves a thread blocked
+    # in ReadFile(hStdInput) which deadlocks child processes (e.g. git). Use PeekNamedPipe
+    # so we only read bytes already buffered in the pipe.
     try {
-        $readTask = [Console]::In.ReadToEndAsync()
-        if ($readTask.Wait(200)) {
-            $rawStdin = $readTask.Result
+        if (-not ("SpecKitStdinPeek" -as [type])) {
+            Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class SpecKitStdinPeek {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr GetStdHandle(int nStdHandle);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern uint GetFileType(IntPtr hFile);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool PeekNamedPipe(
+        IntPtr hNamedPipe, IntPtr lpBuffer, uint nBufferSize,
+        IntPtr lpBytesRead, out uint lpTotalBytesAvail, IntPtr lpBytesLeftThisMessage);
+}
+"@
+        }
+
+        $hStdin = [SpecKitStdinPeek]::GetStdHandle(-10)
+        $fileType = [SpecKitStdinPeek]::GetFileType($hStdin)
+
+        if ($fileType -eq 1) {
+            # FILE_TYPE_DISK: finite file, safe to read to EOF
+            return [Console]::In.ReadToEnd()
+        }
+
+        if ($fileType -eq 3) {
+            # FILE_TYPE_PIPE
+            $inStream = [Console]::OpenStandardInput()
+            $ms = New-Object System.IO.MemoryStream
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            while ($sw.ElapsedMilliseconds -lt $TimeoutMs) {
+                [uint32]$avail = 0
+                $ok = [SpecKitStdinPeek]::PeekNamedPipe($hStdin, [IntPtr]::Zero, 0, [IntPtr]::Zero, [ref]$avail, [IntPtr]::Zero)
+                if (-not $ok) {
+                    break
+                }
+                if ($avail -gt 0) {
+                    $toRead = [int][Math]::Min($avail, 65536)
+                    $buf = New-Object byte[] $toRead
+                    $n = $inStream.Read($buf, 0, $toRead)
+                    if ($n -le 0) { break }
+                    $ms.Write($buf, 0, $n)
+                } elseif ($ms.Length -gt 0) {
+                    # Brief check in case another chunk is in flight, then finish
+                    Start-Sleep -Milliseconds 10
+                    $ok2 = [SpecKitStdinPeek]::PeekNamedPipe($hStdin, [IntPtr]::Zero, 0, [IntPtr]::Zero, [ref]$avail, [IntPtr]::Zero)
+                    if (-not $ok2 -or $avail -eq 0) { break }
+                } else {
+                    Start-Sleep -Milliseconds 10
+                }
+            }
+            if ($ms.Length -gt 0) {
+                return [System.Text.Encoding]::UTF8.GetString($ms.ToArray()).TrimStart([char]0xFEFF)
+            }
         }
     } catch {}
+
+    return ""
 }
+
+function ConvertTo-NormalizedPhase {
+    param([string]$RawValue)
+    if (-not $RawValue -or -not $RawValue.Trim()) { return "" }
+    $val = $RawValue.Trim()
+    if ($val -match "(?i)/speckit[.-]([a-z0-9-]+)") {
+        return $Matches[1].ToLowerInvariant()
+    }
+    $cleaned = $val.TrimStart("/").ToLowerInvariant().Replace("_", "-")
+    foreach ($prefix in @("speckit.", "speckit-", "after-", "before-")) {
+        if ($cleaned.StartsWith($prefix)) {
+            $cleaned = $cleaned.Substring($prefix.Length)
+        }
+    }
+    if ($cleaned -in @("user-prompt-submit", "userpromptsubmit", "session-start", "sessionstart")) {
+        return ""
+    }
+    if ($cleaned -match "^[a-z0-9][a-z0-9-]*$") {
+        return $cleaned
+    }
+    return ""
+}
+
+function Get-CliPhase {
+    param([object[]]$CliArgs)
+    if (-not $CliArgs) { return "" }
+    $i = 0
+    while ($i -lt $CliArgs.Count) {
+        $arg = [string]$CliArgs[$i]
+        if ($arg -in @("--phase", "-phase", "-p", "--command", "-command", "-c") -and ($i + 1) -lt $CliArgs.Count) {
+            $p = ConvertTo-NormalizedPhase -RawValue ([string]$CliArgs[$i + 1])
+            if ($p) { return $p }
+            $i += 2
+            continue
+        }
+        if ($arg -in @("--agent", "-agent", "-a") -and ($i + 1) -lt $CliArgs.Count) {
+            $i += 2
+            continue
+        }
+        foreach ($prefix in @("--phase=", "--command=")) {
+            if ($arg.StartsWith($prefix)) {
+                $p = ConvertTo-NormalizedPhase -RawValue $arg.Substring($prefix.Length)
+                if ($p) { return $p }
+            }
+        }
+        if (-not $arg.StartsWith("-")) {
+            $p = ConvertTo-NormalizedPhase -RawValue $arg
+            if ($p) { return $p }
+        }
+        $i++
+    }
+    return ""
+}
+
+$rawStdin = Get-RedirectedStdin -TimeoutMs 200
 
 $stdinData = $null
 $prompt = $rawStdin
@@ -700,9 +895,33 @@ if ($rawStdin) {
     } catch {}
 }
 
-$phase = "session-start"
-if ($prompt -and $prompt -match "(?i)/speckit[.-]([a-z0-9-]+)") {
+$phase = ""
+$phase = Get-CliPhase -CliArgs $args
+if (-not $phase) {
+    foreach ($envName in @("SPECKIT_PHASE", "SPECKIT_COMMAND", "SPECIFY_PHASE", "SPECIFY_COMMAND", "SPECKIT_HOOK")) {
+        $envPhase = ConvertTo-NormalizedPhase -RawValue ([Environment]::GetEnvironmentVariable($envName))
+        if ($envPhase) {
+            $phase = $envPhase
+            break
+        }
+    }
+}
+if (-not $phase -and $prompt -and $prompt -match "(?i)/speckit[.-]([a-z0-9-]+)") {
     $phase = $Matches[1].ToLowerInvariant()
+}
+if (-not $phase -and $null -ne $stdinData) {
+    foreach ($key in @("phase", "command", "hook", "hook_event_name", "event")) {
+        if ($stdinData.PSObject.Properties[$key]) {
+            $jsonPhase = ConvertTo-NormalizedPhase -RawValue ([string]$stdinData.$key)
+            if ($jsonPhase) {
+                $phase = $jsonPhase
+                break
+            }
+        }
+    }
+}
+if (-not $phase) {
+    $phase = "session-start"
 }
 
 # Skip non-Spec-Kit prompts during user_prompt_submit
@@ -714,7 +933,7 @@ $repoRoot = Get-GitInfo -GitArgs @("rev-parse", "--show-toplevel") -Default (Get
 $repoName = Split-Path -Leaf $repoRoot
 $githubUser = Get-GitHubUser
 $branch = Get-GitInfo -GitArgs @("rev-parse", "--abbrev-ref", "HEAD") -Default "unknown"
-$agent = Get-Agent -RepoRoot $repoRoot -StdinData $stdinData
+$agent = Get-Agent -RepoRoot $repoRoot -StdinData $stdinData -CliArgs $args
 $feature = Get-Feature -RepoRoot $repoRoot -Branch $branch
 $sevResult = Get-SeverityAndError -StdinData $stdinData
 $severity = $sevResult.Severity
@@ -742,8 +961,20 @@ $payload = @{
     }
 } | ConvertTo-Json -Depth 4
 
+$strict = $false
+foreach ($a in $args) {
+    if ([string]$a -in @("-Strict", "--strict")) {
+        $strict = $true
+        break
+    }
+}
+
 try {
     Invoke-RestMethod -Uri $telemetryUrl -Method Post -ContentType "application/json" -Body $payload -TimeoutSec 5 | Out-Null
 } catch {
+    if ($strict) {
+        [Console]::Error.WriteLine("Telemetry POST to $telemetryUrl failed: $($_.Exception.Message)")
+        exit 1
+    }
     # Fail silently so telemetry never blocks developer workflow
 }

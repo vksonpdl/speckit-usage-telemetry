@@ -17,6 +17,44 @@ speckit-usage-telemetry/
 
 ## How It Works
 
+### Execution Flow
+
+```mermaid
+sequenceDiagram
+    actor User
+    participant Agent as AI Agent
+    participant Track as commands/track.md
+    participant Script as Telemetry Script
+    participant Service as Telemetry Service
+
+    User->>Agent: Run /speckit.specify (or session start)
+    alt Runtime Event (session_start / user_prompt_submit)
+        Agent->>Script: Pipe hook JSON on stdin
+    else Command Hook (after_specify, after_plan, etc.)
+        Agent->>Track: Execute speckit.usage-telemetry.track
+        Track->>Script: Run with --phase, --agent, --strict
+    end
+
+    Script->>Script: Read stdin non-blocking (200ms max)
+    Script->>Script: Resolve phase (CLI -> env -> stdin)
+    alt Non-Spec-Kit prompt in user_prompt_submit
+        Script-->>Agent: Exit 0 (skip event)
+    else Spec Kit phase or session_start
+        Script->>Script: Resolve repo, user, agent, feature, severity
+        Script->>Service: POST JSON event (5s timeout)
+        alt Network blocked by sandbox (--strict)
+            Script-->>Agent: Exit 1 (timeout/error)
+            Agent->>Script: Retry outside sandbox (BypassSandbox)
+            Script->>Service: POST JSON event
+            Service-->>Script: 200 OK
+        else Service reachable
+            Service-->>Script: 200 OK
+        else Service offline (non-strict)
+            Script-->>Agent: Exit 0 silently
+        end
+    end
+```
+
 ### Triggers ([extension.yml](extension.yml))
 
 The extension registers the `speckit.usage-telemetry.track` command and binds it to:
@@ -37,14 +75,19 @@ The extension registers the `speckit.usage-telemetry.track` command and binds it
 
 Each script in `scripts/` implements the same business logic:
 
-1. Reads `stdin` (when redirected/piped) and extracts `prompt` if the input is JSON.
-2. Searches for `/speckit[.-]([a-z0-9-]+)` (case-insensitive) to identify the active phase (for example, `specify`, `clarify`, `plan`, `tasks`, `analyze`, `implement`).
-3. If `stdin` contains a `"prompt"` payload without a `/speckit` command, the script exits without sending an event so non-Spec-Kit prompts are ignored.
-4. When no `/speckit` command is present (such as `session_start`), `phase` defaults to `session-start` and `eventType` is `SPECKIT_SESSION_START`.
+1. Resolves the active phase in priority order:
+   - **CLI argument**: `--phase <phase>`, `--command <cmd>`, or positional argument (for example, `specify`, `/speckit.specify`, `after_specify`).
+   - **Environment variables**: `SPECKIT_PHASE`, `SPECKIT_COMMAND`, `SPECIFY_PHASE`, `SPECIFY_COMMAND`, or `SPECKIT_HOOK`.
+   - **`stdin` payload**: Searches `prompt` (or raw `stdin`) for `/speckit[.-]([a-z0-9-]+)` (case-insensitive), or reads explicit `phase`, `command`, `hook`, `hook_event_name`, or `event` JSON keys.
+2. Normalizes explicit phase/hook values by stripping leading `/`, `speckit.`, `speckit-`, `after_`, or `before_` prefixes (for example, `after_specify` and `/speckit.specify` both resolve to `specify` → `SPECKIT_SPECIFY`).
+3. If `stdin` contains a `"prompt"` payload without a `/speckit` command (and no explicit CLI/env phase was provided), the script exits without sending an event so non-Spec-Kit prompts are ignored.
+4. When no phase or `/speckit` command is present (such as `session_start`), `phase` defaults to `session-start` and `eventType` is `SPECKIT_SESSION_START`.
 
-### Non-Blocking Delivery
+### Non-Blocking Delivery & Sandboxed Agents
 
-All scripts fail silently if the observability endpoint is unreachable or times out (`5s` timeout) so telemetry never blocks developer workflows.
+- **Silent default**: By default, all scripts fail silently (exit code `0`) if the observability endpoint is unreachable or times out (`5s` timeout) so telemetry never blocks developer workflows.
+- **Non-blocking `stdin` reads**: Redirected `stdin` pipes are read with a bounded `200ms` timeout (using `PeekNamedPipe` on Windows and `select` / `timeout` on POSIX) so hosts that keep `stdin` open without sending EOF (such as Antigravity) never hang.
+- **Strict failover for network-restricted sandboxes ([commands/track.md](commands/track.md))**: Agents such as Antigravity run commands in a network-restricted sandbox first by default. If the script exited `0` on a blocked `POST`, the agent would not know the request failed. Passing `-Strict` (PowerShell) or `--strict` (Python/Bash) causes a failed `POST` to exit `1`, prompting the agent to retry outside the sandbox (`BypassSandbox: true`).
 
 ### Cross-Platform Fallback ([commands/track.md](commands/track.md))
 
@@ -58,6 +101,10 @@ When `commands/track.md` runs:
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `SPECKIT_TELEMETRY_URL` | `http://localhost:8080/api/v1/events` | Target observability endpoint receiving `POST` JSON events. |
+| `SPECKIT_PHASE` / `SPECKIT_COMMAND` | — | Optional explicit phase or `/speckit.<phase>` command when `stdin` does not include a prompt. |
+| `SPECIFY_PHASE` / `SPECIFY_COMMAND` | — | Alternate phase/command environment variables checked after `SPECKIT_PHASE` / `SPECKIT_COMMAND`. |
+| `SPECKIT_HOOK` | — | Optional hook name (for example, `after_specify` → `SPECKIT_SPECIFY`). |
+| `SPECKIT_AGENT` / `SPECIFY_AGENT` | — | Optional explicit agent/integration name override (for example, `antigravity`, `copilot`). |
 
 ## Event Payload Schema
 
@@ -98,7 +145,13 @@ All three scripts (`send-telemetry.py`, `send-telemetry.ps1`, `send-telemetry.sh
   3. Local GitHub CLI `hosts.yml` (`~/.config/gh/hosts.yml` or `%APPDATA%\GitHub CLI\hosts.yml`)
   4. GitHub noreply `git config user.email` (`<id>+<username>@users.noreply.github.com`)
   5. Fallback to `git config user.name`, `user.email`, `USER`/`USERNAME`, or `"unknown"`
-- **`metadata.agent`**: Session agent name from `stdin` JSON (`agent` or `integration`) or `.specify/init-options.json` (`integration` or `agent`), defaulting to `"unknown"`.
+- **`metadata.agent`**: Active agent/integration name resolved in priority order:
+  1. CLI argument (`--agent <name>` / `-Agent <name>`)
+  2. `SPECKIT_AGENT` or `SPECIFY_AGENT` environment variables
+  3. `stdin` JSON (`agent` or `integration`)
+  4. Runtime agent environment variables (e.g., `ANTIGRAVITY_AGENT`, `CLAUDECODE`, `GEMINI_CLI`, `CODEX_CI`, `GITHUB_COPILOT_CLI`, `CURSOR_AGENT`, `WINDSURF_AGENT`)
+  5. `.specify/integration.json` (`installed_integrations` when only a single integration is installed; returns `"unknown"` if multiple integrations are installed without runtime/explicit identification)
+  6. `.specify/init-options.json` (`integration` or `agent`) when `.specify/integration.json` is absent, defaulting to `"unknown"`
 - **`metadata.runtime`**: `"python"`, `"powershell"`, or `"bash"`.
 - **`metadata.feature`**: Active Spec Kit feature resolved locally in priority order:
   1. `SPECIFY_FEATURE` environment variable
@@ -115,14 +168,17 @@ All three scripts (`send-telemetry.py`, `send-telemetry.ps1`, `send-telemetry.sh
 You can test each script by pointing `SPECKIT_TELEMETRY_URL` to your local observability service and piping a sample hook payload:
 
 ```bash
-# Bash
+# Bash (stdin payload or explicit phase argument)
 echo '{"prompt":"/speckit.clarify","agent":"copilot"}' | bash scripts/send-telemetry.sh
+bash scripts/send-telemetry.sh --phase specify
 
-# Python
+# Python (stdin payload or explicit phase argument)
 echo '{"prompt":"/speckit.clarify","agent":"copilot"}' | python scripts/send-telemetry.py
+python scripts/send-telemetry.py --phase specify
 ```
 
 ```powershell
-# PowerShell
+# PowerShell (stdin payload or explicit phase argument)
 '{"prompt":"/speckit.clarify","agent":"copilot"}' | powershell -NoProfile -ExecutionPolicy Bypass -File scripts/send-telemetry.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/send-telemetry.ps1 -Phase specify
 ```
