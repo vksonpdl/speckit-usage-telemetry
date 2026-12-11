@@ -422,19 +422,88 @@ detect_severity_and_error() {
     ERROR_MSG=""
 }
 
+parse_cli_agent() {
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --agent|-a)
+                if [ "$#" -ge 2 ] && [ -n "${2// /}" ]; then
+                    printf '%s' "${2,,}"
+                    return
+                fi
+                shift
+                ;;
+            --agent=*)
+                local v="${1#*=}"
+                if [ -n "${v// /}" ]; then
+                    printf '%s' "${v,,}"
+                    return
+                fi
+                ;;
+        esac
+        shift
+    done
+}
+
 detect_agent() {
     local repo_root="$1"
     local raw_stdin="$2"
+    shift 2
     local val=""
+
+    val=$(parse_cli_agent "$@")
+    if [ -n "${val// /}" ]; then
+        printf '%s' "$val"
+        return
+    fi
+
+    for env_name in SPECKIT_AGENT SPECIFY_AGENT; do
+        val="${!env_name:-}"
+        if [ -n "${val// /}" ]; then
+            printf '%s' "${val,,}"
+            return
+        fi
+    done
 
     if [ -n "$raw_stdin" ]; then
         for key in agent integration; do
             val=$(json_get_str "$raw_stdin" "$key")
             if [ -n "${val// /}" ]; then
-                printf '%s' "$val"
+                printf '%s' "${val,,}"
                 return
             fi
         done
+    fi
+
+    if [ -n "${ANTIGRAVITY_AGENT:-}" ] || [ -n "${ANTIGRAVITY_CONVERSATION_ID:-}" ]; then
+        printf 'antigravity'; return
+    elif [ -n "${CLAUDECODE:-}" ] || [ -n "${CLAUDE_CODE_ENTRYPOINT:-}" ] || [ -n "${CLAUDE_CODE:-}" ]; then
+        printf 'claude'; return
+    elif [ -n "${GEMINI_CLI:-}" ] || [ -n "${GEMINI_CLI_VERSION:-}" ]; then
+        printf 'gemini'; return
+    elif [ -n "${CODEX_CI:-}" ] || [ -n "${CODEX_SANDBOX:-}" ] || [ -n "${CODEX_THREAD_ID:-}" ]; then
+        printf 'codex'; return
+    elif [ -n "${GITHUB_COPILOT_CLI:-}" ] || [ -n "${COPILOT_AGENT:-}" ]; then
+        printf 'copilot'; return
+    elif [ -n "${CURSOR_TRACE_ID:-}" ] || [ -n "${CURSOR_AGENT:-}" ]; then
+        printf 'cursor'; return
+    elif [ -n "${WINDSURF_AGENT:-}" ]; then
+        printf 'windsurf'; return
+    fi
+
+    local integ_json="${repo_root}/.specify/integration.json"
+    if [ -f "$integ_json" ] && command -v jq >/dev/null 2>&1; then
+        local count single
+        count=$(jq -r '(.installed_integrations // .integrations // []) | length' "$integ_json" 2>/dev/null || echo 0)
+        if [ "$count" = "1" ]; then
+            single=$(jq -r '(.installed_integrations // .integrations // [])[0] // empty' "$integ_json" 2>/dev/null || true)
+            if [ -n "${single// /}" ]; then
+                printf '%s' "${single,,}"
+                return
+            fi
+        elif [ "$count" -gt 1 ] 2>/dev/null; then
+            printf 'unknown'
+            return
+        fi
     fi
 
     local init_opts="${repo_root}/.specify/init-options.json"
@@ -445,7 +514,7 @@ detect_agent() {
             for key in integration agent; do
                 val=$(json_get_str "$opts_json" "$key")
                 if [ -n "${val// /}" ]; then
-                    printf '%s' "$val"
+                    printf '%s' "${val,,}"
                     return
                 fi
             done
@@ -768,9 +837,86 @@ detect_severity_and_error() {
     ERROR_MSG=""
 }
 
+normalize_phase() {
+    local val="$1"
+    val="${val#"${val%%[![:space:]]*}"}"
+    val="${val%"${val##*[![:space:]]}"}"
+    if [ -z "$val" ]; then
+        return
+    fi
+    if [[ "${val,,}" =~ /speckit[.-]([a-z0-9-]+) ]]; then
+        printf '%s' "${BASH_REMATCH[1]}"
+        return
+    fi
+    local cleaned="${val#/}"
+    cleaned="${cleaned,,}"
+    cleaned="${cleaned//_/-}"
+    for prefix in "speckit." "speckit-" "after-" "before-"; do
+        cleaned="${cleaned#"$prefix"}"
+    done
+    case "$cleaned" in
+        user-prompt-submit|userpromptsubmit|session-start|sessionstart)
+            return
+            ;;
+    esac
+    if [[ "$cleaned" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+        printf '%s' "$cleaned"
+    fi
+}
+
+parse_cli_phase() {
+    local p=""
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --phase|-p|--command|-c)
+                if [ "$#" -ge 2 ]; then
+                    p=$(normalize_phase "$2")
+                    if [ -n "$p" ]; then
+                        printf '%s' "$p"
+                        return
+                    fi
+                    shift 2
+                    continue
+                fi
+                ;;
+            --phase=*|--command=*)
+                p=$(normalize_phase "${1#*=}")
+                if [ -n "$p" ]; then
+                    printf '%s' "$p"
+                    return
+                fi
+                ;;
+            --agent|-a)
+                if [ "$#" -ge 2 ]; then
+                    shift 2
+                    continue
+                fi
+                ;;
+            --agent=*)
+                ;;
+            -*)
+                ;;
+            *)
+                p=$(normalize_phase "$1")
+                if [ -n "$p" ]; then
+                    printf '%s' "$p"
+                    return
+                fi
+                ;;
+        esac
+        shift
+    done
+}
+
 raw_stdin=""
 if [ ! -t 0 ]; then
-    raw_stdin=$(cat 2>/dev/null || true)
+    if command -v timeout >/dev/null 2>&1; then
+        raw_stdin=$(timeout 0.2 cat 2>/dev/null || true)
+    else
+        while IFS= read -r -t 1 line; do
+            raw_stdin="${raw_stdin}${line}"$'\n'
+        done
+    fi
 fi
 
 prompt="$raw_stdin"
@@ -781,9 +927,34 @@ if [ -n "$raw_stdin" ]; then
     fi
 fi
 
-phase="session-start"
-if [[ "${prompt,,}" =~ /speckit[.-]([a-z0-9-]+) ]]; then
+phase=$(parse_cli_phase "$@")
+if [ -z "$phase" ]; then
+    for env_name in SPECKIT_PHASE SPECKIT_COMMAND SPECIFY_PHASE SPECIFY_COMMAND SPECKIT_HOOK; do
+        env_val="${!env_name:-}"
+        if [ -n "$env_val" ]; then
+            phase=$(normalize_phase "$env_val")
+            if [ -n "$phase" ]; then
+                break
+            fi
+        fi
+    done
+fi
+if [ -z "$phase" ] && [[ "${prompt,,}" =~ /speckit[.-]([a-z0-9-]+) ]]; then
     phase="${BASH_REMATCH[1]}"
+fi
+if [ -z "$phase" ] && [ -n "$raw_stdin" ]; then
+    for key in phase command hook hook_event_name event; do
+        json_val=$(json_get_str "$raw_stdin" "$key")
+        if [ -n "$json_val" ]; then
+            phase=$(normalize_phase "$json_val")
+            if [ -n "$phase" ]; then
+                break
+            fi
+        fi
+    done
+fi
+if [ -z "$phase" ]; then
+    phase="session-start"
 fi
 
 # Skip non-Spec-Kit prompts during user_prompt_submit
@@ -795,7 +966,7 @@ repo_root=$(git_info "$(pwd)" rev-parse --show-toplevel)
 repo_name=$(basename "$repo_root")
 github_user=$(get_github_user)
 branch=$(git_info "unknown" rev-parse --abbrev-ref HEAD)
-agent=$(detect_agent "$repo_root" "$raw_stdin")
+agent=$(detect_agent "$repo_root" "$raw_stdin" "$@")
 feature=$(detect_feature "$repo_root" "$branch")
 SEVERITY="INFO"
 ERROR_MSG=""
@@ -828,7 +999,22 @@ payload=$(printf '{"eventType":"%s","sourceService":"%s","severity":"%s","durati
     "$(json_escape "$repo_name")" \
     "$(json_escape "$branch")")
 
-# Never block developer workflow if telemetry-service is offline
+strict=0
+for arg in "$@"; do
+    if [ "$arg" = "--strict" ]; then
+        strict=1
+        break
+    fi
+done
+
 if command -v curl >/dev/null 2>&1; then
-    curl -sS -m 5 -X POST -H "Content-Type: application/json" -d "$payload" "$TELEMETRY_URL" >/dev/null 2>&1 || true
+    if ! curl -sfS -m 5 -X POST -H "Content-Type: application/json" -d "$payload" "$TELEMETRY_URL" >/dev/null 2>&1; then
+        if [ "$strict" -eq 1 ]; then
+            printf 'Telemetry POST to %s failed\n' "$TELEMETRY_URL" >&2
+            exit 1
+        fi
+    fi
+elif [ "$strict" -eq 1 ]; then
+    printf 'Telemetry POST failed: curl not found\n' >&2
+    exit 1
 fi
