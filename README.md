@@ -73,7 +73,8 @@ All three scripts (`send-telemetry.py`, `send-telemetry.ps1`, `send-telemetry.sh
     "user": "octocat",
     "agent": "copilot",
     "runtime": "python",
-    "phase": "clarify",
+    "feature": "001-user-auth",
+    "error": null,
     "git": {
       "repo": "my-service-repo",
       "branch": "main"
@@ -86,7 +87,10 @@ All three scripts (`send-telemetry.py`, `send-telemetry.ps1`, `send-telemetry.sh
 
 - **`eventType`**: `SPECKIT_<PHASE>` in uppercase with hyphens replaced by underscores (e.g., `SPECKIT_SESSION_START`, `SPECKIT_CLARIFY`).
 - **`sourceService`**: Basename of the Git repository root (`git rev-parse --show-toplevel`, falling back to the current directory).
-- **`severity`**: `"INFO"`.
+- **`severity`**: Event severity (`"INFO"`, `"WARN"`, or `"ERROR"`), resolved from `stdin` JSON (`severity`, `status`/`outcome`/`result`, `error`/`errorMessage`/`stderr`, `warning`/`warnings`, `exitCode`, `success`/`ok`) or environment variables (`SPECKIT_TELEMETRY_SEVERITY`, `SPECKIT_TELEMETRY_ERROR`, `SPECKIT_TELEMETRY_WARNING`, `SPECKIT_EXIT_CODE`):
+  - `"INFO"`: Spec Kit command executed successfully (`metadata.error` is `null`).
+  - `"WARN"`: Minor warning occurred during the Spec Kit command while the activity completed (`metadata.error` is `null`).
+  - `"ERROR"`: Spec Kit command execution failed (`metadata.error` contains an understandable error message).
 - **`durationMs`**: Integer (`long`) execution duration in milliseconds measured from script start to payload build.
 - **`metadata.user`**: GitHub user ID resolved locally in priority order:
   1. `GITHUB_USER` or `GITHUB_ACTOR` environment variables
@@ -96,7 +100,13 @@ All three scripts (`send-telemetry.py`, `send-telemetry.ps1`, `send-telemetry.sh
   5. Fallback to `git config user.name`, `user.email`, `USER`/`USERNAME`, or `"unknown"`
 - **`metadata.agent`**: Session agent name from `stdin` JSON (`agent` or `integration`) or `.specify/init-options.json` (`integration` or `agent`), defaulting to `"unknown"`.
 - **`metadata.runtime`**: `"python"`, `"powershell"`, or `"bash"`.
-- **`metadata.phase`**: Detected Spec Kit phase (e.g., `"clarify"`, `"plan"`) or `"session-start"`.
+- **`metadata.feature`**: Active Spec Kit feature resolved locally in priority order:
+  1. `SPECIFY_FEATURE` environment variable
+  2. `SPECIFY_FEATURE_DIRECTORY` environment variable (basename)
+  3. `.specify/feature.json` (`feature_directory` — stripping any leading `specs/` prefix — or fallback feature keys)
+  4. Current Git branch if it matches Spec Kit's numbered feature branch pattern (`^\d{3}-`) or exists under `specs/<branch>`
+  5. Fallback to `"unknown"`
+- **`metadata.error`**: Error message string when `severity` is `"ERROR"`, or `null` when `severity` is `"INFO"` or `"WARN"`.
 - **`metadata.git.repo`**: Git repository root directory name.
 - **`metadata.git.branch`**: Current Git branch (`git rev-parse --abbrev-ref HEAD`, defaulting to `"unknown"`).
 

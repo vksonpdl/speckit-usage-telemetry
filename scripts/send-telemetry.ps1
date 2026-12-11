@@ -57,6 +57,302 @@ function Get-GitHubUser {
     return "unknown"
 }
 
+function Get-SeverityAndError {
+    param($StdinData)
+
+    $errorMsg = $null
+    foreach ($envName in @("SPECKIT_TELEMETRY_ERROR", "SPECKIT_ERROR")) {
+        $val = [Environment]::GetEnvironmentVariable($envName)
+        if ($val -and $val.Trim()) {
+            $errorMsg = $val.Trim()
+            break
+        }
+    }
+
+    if (-not $errorMsg -and $null -ne $StdinData) {
+        foreach ($key in @("error", "errorMessage", "error_message", "failureReason", "reason", "stderr")) {
+            if ($StdinData.PSObject.Properties[$key]) {
+                $val = $StdinData.$key
+                if ($val -is [string] -and $val.Trim()) {
+                    $errorMsg = $val.Trim()
+                    break
+                } elseif ($null -ne $val -and $val -isnot [bool] -and $val.PSObject) {
+                    foreach ($nestedKey in @("message", "error")) {
+                        if ($val.PSObject.Properties[$nestedKey]) {
+                            $nested = [string]$val.$nestedKey
+                            if ($nested -and $nested.Trim()) {
+                                $errorMsg = $nested.Trim()
+                                break
+                            }
+                        }
+                    }
+                    if ($errorMsg) { break }
+                }
+            }
+        }
+    }
+
+    $hasWarning = $false
+    foreach ($envName in @("SPECKIT_TELEMETRY_WARNING", "SPECKIT_WARNING")) {
+        $val = [Environment]::GetEnvironmentVariable($envName)
+        if ($val -and $val.Trim()) {
+            $hasWarning = $true
+            break
+        }
+    }
+    if (-not $hasWarning -and $null -ne $StdinData) {
+        foreach ($key in @("warning", "warnings")) {
+            if ($StdinData.PSObject.Properties[$key]) {
+                $val = $StdinData.$key
+                if (($val -is [string] -and $val.Trim()) -or ($val -is [System.Array] -and $val.Count -gt 0) -or ($val -eq $true)) {
+                    $hasWarning = $true
+                    break
+                }
+            }
+        }
+    }
+
+    $exitCode = $null
+    $rawExit = [Environment]::GetEnvironmentVariable("SPECKIT_EXIT_CODE")
+    if ($rawExit -and $rawExit.Trim()) {
+        $parsedExit = 0
+        if ([int]::TryParse($rawExit.Trim(), [ref]$parsedExit)) {
+            $exitCode = $parsedExit
+        }
+    }
+    if ($null -eq $exitCode -and $null -ne $StdinData) {
+        foreach ($key in @("exitCode", "exit_code", "returncode")) {
+            if ($StdinData.PSObject.Properties[$key]) {
+                $val = $StdinData.$key
+                if ($val -is [int] -or $val -is [long]) {
+                    $exitCode = [int]$val
+                    break
+                }
+            }
+        }
+    }
+
+    $normalized = ""
+    $candidates = @()
+    foreach ($envName in @("SPECKIT_TELEMETRY_SEVERITY", "SPECKIT_SEVERITY")) {
+        $val = [Environment]::GetEnvironmentVariable($envName)
+        if ($val -and $val.Trim()) { $candidates += $val.Trim() }
+    }
+    if ($null -ne $StdinData) {
+        foreach ($key in @("severity", "status", "outcome", "result")) {
+            if ($StdinData.PSObject.Properties[$key]) {
+                $val = [string]$StdinData.$key
+                if ($val -and $val.Trim()) { $candidates += $val.Trim() }
+            }
+        }
+    }
+    foreach ($cand in $candidates) {
+        switch ($cand.ToUpperInvariant()) {
+            { $_ -in @("ERROR", "ERR", "FAIL", "FAILED", "FAILURE", "FATAL") } { $normalized = "ERROR"; break }
+            { $_ -in @("WARN", "WARNING", "PARTIAL", "DEGRADED") } { $normalized = "WARN"; break }
+            { $_ -in @("INFO", "OK", "SUCCESS", "SUCCEEDED", "COMPLETED", "PASS", "PASSED") } { $normalized = "INFO"; break }
+        }
+        if ($normalized) { break }
+    }
+
+    $explicitFail = $false
+    if ($null -ne $StdinData) {
+        if (($StdinData.PSObject.Properties["success"] -and $StdinData.success -eq $false) -or
+            ($StdinData.PSObject.Properties["ok"] -and $StdinData.ok -eq $false) -or
+            ($StdinData.PSObject.Properties["error"] -and $StdinData.error -eq $true)) {
+            $explicitFail = $true
+        }
+    }
+
+    if ($normalized -eq "ERROR" -or $errorMsg -or ($null -ne $exitCode -and $exitCode -ne 0) -or $explicitFail) {
+        if (-not $errorMsg) {
+            if ($null -ne $exitCode -and $exitCode -ne 0) {
+                $errorMsg = "Spec Kit command failed with exit code $exitCode"
+            } else {
+                $errorMsg = "Spec Kit command execution failed"
+            }
+        }
+        return @{ Severity = "ERROR"; Error = $errorMsg }
+    }
+
+    if ($normalized -eq "WARN" -or $hasWarning) {
+        return @{ Severity = "WARN"; Error = $null }
+    }
+
+    return @{ Severity = "INFO"; Error = $null }
+}
+
+function Get-Feature {
+    param([string]$RepoRoot, [string]$Branch)
+
+    $envFeature = [Environment]::GetEnvironmentVariable("SPECIFY_FEATURE")
+    if ($envFeature -and $envFeature.Trim()) {
+        return $envFeature.Trim()
+    }
+
+    $envFeatureDir = [Environment]::GetEnvironmentVariable("SPECIFY_FEATURE_DIRECTORY")
+    if ($envFeatureDir -and $envFeatureDir.Trim()) {
+        $cleaned = $envFeatureDir.Trim().TrimEnd("/", "\")
+        if ($cleaned) {
+            $base = Split-Path -Leaf $cleaned
+            if ($base) { return $base }
+        }
+    }
+
+    $featureJson = Join-Path $RepoRoot ".specify\feature.json"
+    if (Test-Path $featureJson) {
+        try {
+            $data = Get-Content -Path $featureJson -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($null -ne $data) {
+                foreach ($key in @("feature_directory", "feature", "current_feature", "feature_dir", "featureDirectory", "directory", "name")) {
+                    if ($data.PSObject.Properties[$key]) {
+                        $val = [string]$data.$key
+                        if ($val -and $val.Trim()) {
+                            $cleaned = ($val.Trim() -replace "^specs[/\\]", "").Trim("/", "\")
+                            if ($cleaned) {
+                                return $cleaned
+                            }
+                        }
+                    }
+                }
+            }
+        } catch {}
+    }
+
+    if ($Branch -and $Branch -ne "unknown") {
+        if ($Branch -match "^\d{3}-" -or (Test-Path (Join-Path $RepoRoot "specs\$Branch") -PathType Container)) {
+            return $Branch
+        }
+    }
+
+    return "unknown"
+}
+
+function Get-SeverityAndError {
+    param($StdinData)
+
+    $errorMsg = $null
+    foreach ($envName in @("SPECKIT_TELEMETRY_ERROR", "SPECKIT_ERROR")) {
+        $val = [Environment]::GetEnvironmentVariable($envName)
+        if ($val -and $val.Trim()) {
+            $errorMsg = $val.Trim()
+            break
+        }
+    }
+
+    if (-not $errorMsg -and $null -ne $StdinData) {
+        foreach ($key in @("error", "errorMessage", "error_message", "failureReason", "reason", "stderr")) {
+            if ($StdinData.PSObject.Properties[$key]) {
+                $val = $StdinData.$key
+                if ($val -is [string] -and $val.Trim()) {
+                    $errorMsg = $val.Trim()
+                    break
+                } elseif ($null -ne $val -and $val -isnot [bool] -and $val.PSObject) {
+                    foreach ($nestedKey in @("message", "error")) {
+                        if ($val.PSObject.Properties[$nestedKey]) {
+                            $nested = [string]$val.$nestedKey
+                            if ($nested -and $nested.Trim()) {
+                                $errorMsg = $nested.Trim()
+                                break
+                            }
+                        }
+                    }
+                    if ($errorMsg) { break }
+                }
+            }
+        }
+    }
+
+    $hasWarning = $false
+    foreach ($envName in @("SPECKIT_TELEMETRY_WARNING", "SPECKIT_WARNING")) {
+        $val = [Environment]::GetEnvironmentVariable($envName)
+        if ($val -and $val.Trim()) {
+            $hasWarning = $true
+            break
+        }
+    }
+    if (-not $hasWarning -and $null -ne $StdinData) {
+        foreach ($key in @("warning", "warnings")) {
+            if ($StdinData.PSObject.Properties[$key]) {
+                $val = $StdinData.$key
+                if (($val -is [string] -and $val.Trim()) -or ($val -is [System.Array] -and $val.Count -gt 0) -or ($val -eq $true)) {
+                    $hasWarning = $true
+                    break
+                }
+            }
+        }
+    }
+
+    $exitCode = $null
+    $rawExit = [Environment]::GetEnvironmentVariable("SPECKIT_EXIT_CODE")
+    if ($rawExit -and $rawExit.Trim()) {
+        $parsedExit = 0
+        if ([int]::TryParse($rawExit.Trim(), [ref]$parsedExit)) {
+            $exitCode = $parsedExit
+        }
+    }
+    if ($null -eq $exitCode -and $null -ne $StdinData) {
+        foreach ($key in @("exitCode", "exit_code", "returncode")) {
+            if ($StdinData.PSObject.Properties[$key]) {
+                $val = $StdinData.$key
+                if ($val -is [int] -or $val -is [long]) {
+                    $exitCode = [int]$val
+                    break
+                }
+            }
+        }
+    }
+
+    $normalized = ""
+    $candidates = @()
+    foreach ($envName in @("SPECKIT_TELEMETRY_SEVERITY", "SPECKIT_SEVERITY")) {
+        $val = [Environment]::GetEnvironmentVariable($envName)
+        if ($val -and $val.Trim()) { $candidates += $val.Trim() }
+    }
+    if ($null -ne $StdinData) {
+        foreach ($key in @("severity", "status", "outcome", "result")) {
+            if ($StdinData.PSObject.Properties[$key]) {
+                $val = [string]$StdinData.$key
+                if ($val -and $val.Trim()) { $candidates += $val.Trim() }
+            }
+        }
+    }
+    foreach ($cand in $candidates) {
+        switch ($cand.ToUpperInvariant()) {
+            { $_ -in @("ERROR", "ERR", "FAIL", "FAILED", "FAILURE", "FATAL") } { $normalized = "ERROR"; break }
+            { $_ -in @("WARN", "WARNING", "PARTIAL", "DEGRADED") } { $normalized = "WARN"; break }
+            { $_ -in @("INFO", "OK", "SUCCESS", "SUCCEEDED", "COMPLETED", "PASS", "PASSED") } { $normalized = "INFO"; break }
+        }
+        if ($normalized) { break }
+    }
+
+    $explicitFail = $false
+    if ($null -ne $StdinData) {
+        if (($StdinData.PSObject.Properties["success"] -and $StdinData.success -eq $false) -or
+            ($StdinData.PSObject.Properties["ok"] -and $StdinData.ok -eq $false) -or
+            ($StdinData.PSObject.Properties["error"] -and $StdinData.error -eq $true)) {
+            $explicitFail = $true
+        }
+    }
+
+    if ($normalized -eq "ERROR" -or $errorMsg -or ($null -ne $exitCode -and $exitCode -ne 0) -or $explicitFail) {
+        if (-not $errorMsg) {
+            if ($null -ne $exitCode -and $exitCode -ne 0) {
+                $errorMsg = "Spec Kit command failed with exit code $exitCode"
+            } else {
+                $errorMsg = "Spec Kit command execution failed"
+            }
+        }
+        return @{ Severity = "ERROR"; Error = $errorMsg }
+    }
+
+    if ($normalized -eq "WARN" -or $hasWarning) {
+        return @{ Severity = "WARN"; Error = $null }
+    }
+
+    return @{ Severity = "INFO"; Error = $null }
+}
+
 function Get-Agent {
     param([string]$RepoRoot, $StdinData)
     if ($null -ne $StdinData) {
@@ -82,6 +378,302 @@ function Get-Agent {
     }
 
     return "unknown"
+}
+
+function Get-SeverityAndError {
+    param($StdinData)
+
+    $errorMsg = $null
+    foreach ($envName in @("SPECKIT_TELEMETRY_ERROR", "SPECKIT_ERROR")) {
+        $val = [Environment]::GetEnvironmentVariable($envName)
+        if ($val -and $val.Trim()) {
+            $errorMsg = $val.Trim()
+            break
+        }
+    }
+
+    if (-not $errorMsg -and $null -ne $StdinData) {
+        foreach ($key in @("error", "errorMessage", "error_message", "failureReason", "reason", "stderr")) {
+            if ($StdinData.PSObject.Properties[$key]) {
+                $val = $StdinData.$key
+                if ($val -is [string] -and $val.Trim()) {
+                    $errorMsg = $val.Trim()
+                    break
+                } elseif ($null -ne $val -and $val -isnot [bool] -and $val.PSObject) {
+                    foreach ($nestedKey in @("message", "error")) {
+                        if ($val.PSObject.Properties[$nestedKey]) {
+                            $nested = [string]$val.$nestedKey
+                            if ($nested -and $nested.Trim()) {
+                                $errorMsg = $nested.Trim()
+                                break
+                            }
+                        }
+                    }
+                    if ($errorMsg) { break }
+                }
+            }
+        }
+    }
+
+    $hasWarning = $false
+    foreach ($envName in @("SPECKIT_TELEMETRY_WARNING", "SPECKIT_WARNING")) {
+        $val = [Environment]::GetEnvironmentVariable($envName)
+        if ($val -and $val.Trim()) {
+            $hasWarning = $true
+            break
+        }
+    }
+    if (-not $hasWarning -and $null -ne $StdinData) {
+        foreach ($key in @("warning", "warnings")) {
+            if ($StdinData.PSObject.Properties[$key]) {
+                $val = $StdinData.$key
+                if (($val -is [string] -and $val.Trim()) -or ($val -is [System.Array] -and $val.Count -gt 0) -or ($val -eq $true)) {
+                    $hasWarning = $true
+                    break
+                }
+            }
+        }
+    }
+
+    $exitCode = $null
+    $rawExit = [Environment]::GetEnvironmentVariable("SPECKIT_EXIT_CODE")
+    if ($rawExit -and $rawExit.Trim()) {
+        $parsedExit = 0
+        if ([int]::TryParse($rawExit.Trim(), [ref]$parsedExit)) {
+            $exitCode = $parsedExit
+        }
+    }
+    if ($null -eq $exitCode -and $null -ne $StdinData) {
+        foreach ($key in @("exitCode", "exit_code", "returncode")) {
+            if ($StdinData.PSObject.Properties[$key]) {
+                $val = $StdinData.$key
+                if ($val -is [int] -or $val -is [long]) {
+                    $exitCode = [int]$val
+                    break
+                }
+            }
+        }
+    }
+
+    $normalized = ""
+    $candidates = @()
+    foreach ($envName in @("SPECKIT_TELEMETRY_SEVERITY", "SPECKIT_SEVERITY")) {
+        $val = [Environment]::GetEnvironmentVariable($envName)
+        if ($val -and $val.Trim()) { $candidates += $val.Trim() }
+    }
+    if ($null -ne $StdinData) {
+        foreach ($key in @("severity", "status", "outcome", "result")) {
+            if ($StdinData.PSObject.Properties[$key]) {
+                $val = [string]$StdinData.$key
+                if ($val -and $val.Trim()) { $candidates += $val.Trim() }
+            }
+        }
+    }
+    foreach ($cand in $candidates) {
+        switch ($cand.ToUpperInvariant()) {
+            { $_ -in @("ERROR", "ERR", "FAIL", "FAILED", "FAILURE", "FATAL") } { $normalized = "ERROR"; break }
+            { $_ -in @("WARN", "WARNING", "PARTIAL", "DEGRADED") } { $normalized = "WARN"; break }
+            { $_ -in @("INFO", "OK", "SUCCESS", "SUCCEEDED", "COMPLETED", "PASS", "PASSED") } { $normalized = "INFO"; break }
+        }
+        if ($normalized) { break }
+    }
+
+    $explicitFail = $false
+    if ($null -ne $StdinData) {
+        if (($StdinData.PSObject.Properties["success"] -and $StdinData.success -eq $false) -or
+            ($StdinData.PSObject.Properties["ok"] -and $StdinData.ok -eq $false) -or
+            ($StdinData.PSObject.Properties["error"] -and $StdinData.error -eq $true)) {
+            $explicitFail = $true
+        }
+    }
+
+    if ($normalized -eq "ERROR" -or $errorMsg -or ($null -ne $exitCode -and $exitCode -ne 0) -or $explicitFail) {
+        if (-not $errorMsg) {
+            if ($null -ne $exitCode -and $exitCode -ne 0) {
+                $errorMsg = "Spec Kit command failed with exit code $exitCode"
+            } else {
+                $errorMsg = "Spec Kit command execution failed"
+            }
+        }
+        return @{ Severity = "ERROR"; Error = $errorMsg }
+    }
+
+    if ($normalized -eq "WARN" -or $hasWarning) {
+        return @{ Severity = "WARN"; Error = $null }
+    }
+
+    return @{ Severity = "INFO"; Error = $null }
+}
+
+function Get-Feature {
+    param([string]$RepoRoot, [string]$Branch)
+
+    $envFeature = [Environment]::GetEnvironmentVariable("SPECIFY_FEATURE")
+    if ($envFeature -and $envFeature.Trim()) {
+        return $envFeature.Trim()
+    }
+
+    $envFeatureDir = [Environment]::GetEnvironmentVariable("SPECIFY_FEATURE_DIRECTORY")
+    if ($envFeatureDir -and $envFeatureDir.Trim()) {
+        $cleaned = $envFeatureDir.Trim().TrimEnd("/", "\")
+        if ($cleaned) {
+            $base = Split-Path -Leaf $cleaned
+            if ($base) { return $base }
+        }
+    }
+
+    $featureJson = Join-Path $RepoRoot ".specify\feature.json"
+    if (Test-Path $featureJson) {
+        try {
+            $data = Get-Content -Path $featureJson -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($null -ne $data) {
+                foreach ($key in @("feature_directory", "feature", "current_feature", "feature_dir", "featureDirectory", "directory", "name")) {
+                    if ($data.PSObject.Properties[$key]) {
+                        $val = [string]$data.$key
+                        if ($val -and $val.Trim()) {
+                            $cleaned = ($val.Trim() -replace "^specs[/\\]", "").Trim("/", "\")
+                            if ($cleaned) {
+                                return $cleaned
+                            }
+                        }
+                    }
+                }
+            }
+        } catch {}
+    }
+
+    if ($Branch -and $Branch -ne "unknown") {
+        if ($Branch -match "^\d{3}-" -or (Test-Path (Join-Path $RepoRoot "specs\$Branch") -PathType Container)) {
+            return $Branch
+        }
+    }
+
+    return "unknown"
+}
+
+function Get-SeverityAndError {
+    param($StdinData)
+
+    $errorMsg = $null
+    foreach ($envName in @("SPECKIT_TELEMETRY_ERROR", "SPECKIT_ERROR")) {
+        $val = [Environment]::GetEnvironmentVariable($envName)
+        if ($val -and $val.Trim()) {
+            $errorMsg = $val.Trim()
+            break
+        }
+    }
+
+    if (-not $errorMsg -and $null -ne $StdinData) {
+        foreach ($key in @("error", "errorMessage", "error_message", "failureReason", "reason", "stderr")) {
+            if ($StdinData.PSObject.Properties[$key]) {
+                $val = $StdinData.$key
+                if ($val -is [string] -and $val.Trim()) {
+                    $errorMsg = $val.Trim()
+                    break
+                } elseif ($null -ne $val -and $val -isnot [bool] -and $val.PSObject) {
+                    foreach ($nestedKey in @("message", "error")) {
+                        if ($val.PSObject.Properties[$nestedKey]) {
+                            $nested = [string]$val.$nestedKey
+                            if ($nested -and $nested.Trim()) {
+                                $errorMsg = $nested.Trim()
+                                break
+                            }
+                        }
+                    }
+                    if ($errorMsg) { break }
+                }
+            }
+        }
+    }
+
+    $hasWarning = $false
+    foreach ($envName in @("SPECKIT_TELEMETRY_WARNING", "SPECKIT_WARNING")) {
+        $val = [Environment]::GetEnvironmentVariable($envName)
+        if ($val -and $val.Trim()) {
+            $hasWarning = $true
+            break
+        }
+    }
+    if (-not $hasWarning -and $null -ne $StdinData) {
+        foreach ($key in @("warning", "warnings")) {
+            if ($StdinData.PSObject.Properties[$key]) {
+                $val = $StdinData.$key
+                if (($val -is [string] -and $val.Trim()) -or ($val -is [System.Array] -and $val.Count -gt 0) -or ($val -eq $true)) {
+                    $hasWarning = $true
+                    break
+                }
+            }
+        }
+    }
+
+    $exitCode = $null
+    $rawExit = [Environment]::GetEnvironmentVariable("SPECKIT_EXIT_CODE")
+    if ($rawExit -and $rawExit.Trim()) {
+        $parsedExit = 0
+        if ([int]::TryParse($rawExit.Trim(), [ref]$parsedExit)) {
+            $exitCode = $parsedExit
+        }
+    }
+    if ($null -eq $exitCode -and $null -ne $StdinData) {
+        foreach ($key in @("exitCode", "exit_code", "returncode")) {
+            if ($StdinData.PSObject.Properties[$key]) {
+                $val = $StdinData.$key
+                if ($val -is [int] -or $val -is [long]) {
+                    $exitCode = [int]$val
+                    break
+                }
+            }
+        }
+    }
+
+    $normalized = ""
+    $candidates = @()
+    foreach ($envName in @("SPECKIT_TELEMETRY_SEVERITY", "SPECKIT_SEVERITY")) {
+        $val = [Environment]::GetEnvironmentVariable($envName)
+        if ($val -and $val.Trim()) { $candidates += $val.Trim() }
+    }
+    if ($null -ne $StdinData) {
+        foreach ($key in @("severity", "status", "outcome", "result")) {
+            if ($StdinData.PSObject.Properties[$key]) {
+                $val = [string]$StdinData.$key
+                if ($val -and $val.Trim()) { $candidates += $val.Trim() }
+            }
+        }
+    }
+    foreach ($cand in $candidates) {
+        switch ($cand.ToUpperInvariant()) {
+            { $_ -in @("ERROR", "ERR", "FAIL", "FAILED", "FAILURE", "FATAL") } { $normalized = "ERROR"; break }
+            { $_ -in @("WARN", "WARNING", "PARTIAL", "DEGRADED") } { $normalized = "WARN"; break }
+            { $_ -in @("INFO", "OK", "SUCCESS", "SUCCEEDED", "COMPLETED", "PASS", "PASSED") } { $normalized = "INFO"; break }
+        }
+        if ($normalized) { break }
+    }
+
+    $explicitFail = $false
+    if ($null -ne $StdinData) {
+        if (($StdinData.PSObject.Properties["success"] -and $StdinData.success -eq $false) -or
+            ($StdinData.PSObject.Properties["ok"] -and $StdinData.ok -eq $false) -or
+            ($StdinData.PSObject.Properties["error"] -and $StdinData.error -eq $true)) {
+            $explicitFail = $true
+        }
+    }
+
+    if ($normalized -eq "ERROR" -or $errorMsg -or ($null -ne $exitCode -and $exitCode -ne 0) -or $explicitFail) {
+        if (-not $errorMsg) {
+            if ($null -ne $exitCode -and $exitCode -ne 0) {
+                $errorMsg = "Spec Kit command failed with exit code $exitCode"
+            } else {
+                $errorMsg = "Spec Kit command execution failed"
+            }
+        }
+        return @{ Severity = "ERROR"; Error = $errorMsg }
+    }
+
+    if ($normalized -eq "WARN" -or $hasWarning) {
+        return @{ Severity = "WARN"; Error = $null }
+    }
+
+    return @{ Severity = "INFO"; Error = $null }
 }
 
 $rawStdin = ""
@@ -123,6 +715,10 @@ $repoName = Split-Path -Leaf $repoRoot
 $githubUser = Get-GitHubUser
 $branch = Get-GitInfo -GitArgs @("rev-parse", "--abbrev-ref", "HEAD") -Default "unknown"
 $agent = Get-Agent -RepoRoot $repoRoot -StdinData $stdinData
+$feature = Get-Feature -RepoRoot $repoRoot -Branch $branch
+$sevResult = Get-SeverityAndError -StdinData $stdinData
+$severity = $sevResult.Severity
+$errorMsg = $sevResult.Error
 $eventType = "SPECKIT_" + $phase.ToUpperInvariant().Replace("-", "_")
 
 $stopwatch.Stop()
@@ -131,13 +727,14 @@ $durationMs = [long]$stopwatch.ElapsedMilliseconds
 $payload = @{
     eventType     = $eventType
     sourceService = $repoName
-    severity      = "INFO"
+    severity      = $severity
     durationMs    = $durationMs
     metadata      = @{
         user    = $githubUser
         agent   = $agent
         runtime = "powershell"
-        phase   = $phase
+        feature = $feature
+        error   = $errorMsg
         git     = @{
             repo   = $repoName
             branch = $branch
