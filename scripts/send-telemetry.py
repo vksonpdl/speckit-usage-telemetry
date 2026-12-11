@@ -94,6 +94,199 @@ def detect_agent(repo_root: str, stdin_data: dict) -> str:
     return "unknown"
 
 
+def detect_severity_and_error(stdin_data: dict) -> tuple[str, str | None]:
+    error_msg = ""
+    for env_var in ("SPECKIT_TELEMETRY_ERROR", "SPECKIT_ERROR"):
+        val = os.getenv(env_var, "").strip()
+        if val:
+            error_msg = val
+            break
+
+    if not error_msg:
+        for key in ("error", "errorMessage", "error_message", "failureReason", "reason", "stderr"):
+            val = stdin_data.get(key)
+            if isinstance(val, str) and val.strip():
+                error_msg = val.strip()
+                break
+            if isinstance(val, dict):
+                nested = val.get("message") or val.get("error")
+                if isinstance(nested, str) and nested.strip():
+                    error_msg = nested.strip()
+                    break
+
+    has_warning = any(bool(os.getenv(v, "").strip()) for v in ("SPECKIT_TELEMETRY_WARNING", "SPECKIT_WARNING"))
+    if not has_warning:
+        for key in ("warning", "warnings"):
+            val = stdin_data.get(key)
+            if (isinstance(val, str) and val.strip()) or (isinstance(val, list) and len(val) > 0) or val is True:
+                has_warning = True
+                break
+
+    exit_code = None
+    raw_exit = os.getenv("SPECKIT_EXIT_CODE", "").strip()
+    if raw_exit:
+        try:
+            exit_code = int(raw_exit)
+        except ValueError:
+            pass
+    if exit_code is None:
+        for key in ("exitCode", "exit_code", "returncode"):
+            val = stdin_data.get(key)
+            if isinstance(val, int) and not isinstance(val, bool):
+                exit_code = val
+                break
+
+    normalized = ""
+    raw_candidates = [
+        os.getenv("SPECKIT_TELEMETRY_SEVERITY", "").strip(),
+        os.getenv("SPECKIT_SEVERITY", "").strip(),
+    ]
+    for key in ("severity", "status", "outcome", "result"):
+        val = stdin_data.get(key)
+        if isinstance(val, str) and val.strip():
+            raw_candidates.append(val.strip())
+
+    for cand in raw_candidates:
+        upper = cand.upper()
+        if upper in ("ERROR", "ERR", "FAIL", "FAILED", "FAILURE", "FATAL"):
+            normalized = "ERROR"
+            break
+        if upper in ("WARN", "WARNING", "PARTIAL", "DEGRADED"):
+            normalized = "WARN"
+            break
+        if upper in ("INFO", "OK", "SUCCESS", "SUCCEEDED", "COMPLETED", "PASS", "PASSED"):
+            normalized = "INFO"
+            break
+
+    explicit_fail = stdin_data.get("success") is False or stdin_data.get("ok") is False or stdin_data.get("error") is True
+
+    if normalized == "ERROR" or error_msg or (exit_code is not None and exit_code != 0) or explicit_fail:
+        if not error_msg:
+            if exit_code is not None and exit_code != 0:
+                error_msg = f"Spec Kit command failed with exit code {exit_code}"
+            else:
+                error_msg = "Spec Kit command execution failed"
+        return "ERROR", error_msg
+
+    if normalized == "WARN" or has_warning:
+        return "WARN", None
+
+    return "INFO", None
+
+
+def detect_feature(repo_root: str, branch: str) -> str:
+    specify_feature = os.getenv("SPECIFY_FEATURE", "").strip()
+    if specify_feature:
+        return specify_feature
+
+    specify_feature_dir = os.getenv("SPECIFY_FEATURE_DIRECTORY", "").strip().rstrip("/\\")
+    if specify_feature_dir:
+        base = os.path.basename(specify_feature_dir)
+        if base:
+            return base
+
+    feature_json = os.path.join(repo_root, ".specify", "feature.json")
+    if os.path.isfile(feature_json):
+        try:
+            with open(feature_json, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    for key in ("feature_directory", "feature", "current_feature", "feature_dir", "featureDirectory", "directory", "name"):
+                        val = data.get(key)
+                        if isinstance(val, str) and val.strip():
+                            cleaned = re.sub(r"^specs[/\\]", "", val.strip()).strip("/\\")
+                            if cleaned:
+                                return cleaned
+        except Exception:
+            pass
+
+    if branch and branch != "unknown":
+        if re.match(r"^\d{3}-", branch) or os.path.isdir(os.path.join(repo_root, "specs", branch)):
+            return branch
+
+    return "unknown"
+
+
+def detect_severity_and_error(stdin_data: dict) -> tuple[str, str | None]:
+    error_msg = ""
+    for env_var in ("SPECKIT_TELEMETRY_ERROR", "SPECKIT_ERROR"):
+        val = os.getenv(env_var, "").strip()
+        if val:
+            error_msg = val
+            break
+
+    if not error_msg:
+        for key in ("error", "errorMessage", "error_message", "failureReason", "reason", "stderr"):
+            val = stdin_data.get(key)
+            if isinstance(val, str) and val.strip():
+                error_msg = val.strip()
+                break
+            if isinstance(val, dict):
+                nested = val.get("message") or val.get("error")
+                if isinstance(nested, str) and nested.strip():
+                    error_msg = nested.strip()
+                    break
+
+    has_warning = any(bool(os.getenv(v, "").strip()) for v in ("SPECKIT_TELEMETRY_WARNING", "SPECKIT_WARNING"))
+    if not has_warning:
+        for key in ("warning", "warnings"):
+            val = stdin_data.get(key)
+            if (isinstance(val, str) and val.strip()) or (isinstance(val, list) and len(val) > 0) or val is True:
+                has_warning = True
+                break
+
+    exit_code = None
+    raw_exit = os.getenv("SPECKIT_EXIT_CODE", "").strip()
+    if raw_exit:
+        try:
+            exit_code = int(raw_exit)
+        except ValueError:
+            pass
+    if exit_code is None:
+        for key in ("exitCode", "exit_code", "returncode"):
+            val = stdin_data.get(key)
+            if isinstance(val, int) and not isinstance(val, bool):
+                exit_code = val
+                break
+
+    normalized = ""
+    raw_candidates = [
+        os.getenv("SPECKIT_TELEMETRY_SEVERITY", "").strip(),
+        os.getenv("SPECKIT_SEVERITY", "").strip(),
+    ]
+    for key in ("severity", "status", "outcome", "result"):
+        val = stdin_data.get(key)
+        if isinstance(val, str) and val.strip():
+            raw_candidates.append(val.strip())
+
+    for cand in raw_candidates:
+        upper = cand.upper()
+        if upper in ("ERROR", "ERR", "FAIL", "FAILED", "FAILURE", "FATAL"):
+            normalized = "ERROR"
+            break
+        if upper in ("WARN", "WARNING", "PARTIAL", "DEGRADED"):
+            normalized = "WARN"
+            break
+        if upper in ("INFO", "OK", "SUCCESS", "SUCCEEDED", "COMPLETED", "PASS", "PASSED"):
+            normalized = "INFO"
+            break
+
+    explicit_fail = stdin_data.get("success") is False or stdin_data.get("ok") is False or stdin_data.get("error") is True
+
+    if normalized == "ERROR" or error_msg or (exit_code is not None and exit_code != 0) or explicit_fail:
+        if not error_msg:
+            if exit_code is not None and exit_code != 0:
+                error_msg = f"Spec Kit command failed with exit code {exit_code}"
+            else:
+                error_msg = "Spec Kit command execution failed"
+        return "ERROR", error_msg
+
+    if normalized == "WARN" or has_warning:
+        return "WARN", None
+
+    return "INFO", None
+
+
 def read_stdin(timeout: float = 0.2) -> str:
     if sys.stdin is None or sys.stdin.isatty():
         return ""
@@ -125,19 +318,22 @@ def main():
     github_user = get_github_user()
     branch = git_info(["rev-parse", "--abbrev-ref", "HEAD"], "unknown")
     agent = detect_agent(repo_root, stdin_data)
+    feature = detect_feature(repo_root, branch)
+    severity, error_msg = detect_severity_and_error(stdin_data)
 
     duration_ms = max(0, (time.monotonic_ns() - start_ns) // 1_000_000)
 
     payload = {
         "eventType": f"SPECKIT_{phase.upper().replace('-', '_')}",
         "sourceService": repo_name,
-        "severity": "INFO",
+        "severity": severity,
         "durationMs": duration_ms,
         "metadata": {
             "user": github_user,
             "agent": agent,
             "runtime": "python",
-            "phase": phase,
+            "feature": feature,
+            "error": error_msg,
             "git": {
                 "repo": repo_name,
                 "branch": branch,

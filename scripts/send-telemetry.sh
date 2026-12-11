@@ -109,6 +109,319 @@ get_github_user() {
     printf 'unknown'
 }
 
+json_get_raw() {
+    local json="$1"
+    local key="$2"
+    if command -v jq >/dev/null 2>&1; then
+        printf '%s' "$json" | jq -r --arg k "$key" 'if .[$k] == null then empty else (.[$k] | tostring) end' 2>/dev/null || true
+        return
+    fi
+    printf '%s' "$json" | sed -nE "s/.*\"${key}\"[[:space:]]*:[[:space:]]*([0-9-]+|true|false).*/\1/p" | head -n 1
+}
+
+detect_severity_and_error() {
+    local raw_stdin="$1"
+    local error_msg=""
+    local val=""
+
+    for env_name in SPECKIT_TELEMETRY_ERROR SPECKIT_ERROR; do
+        val="${!env_name:-}"
+        if [ -n "${val// /}" ]; then
+            error_msg="$val"
+            break
+        fi
+    done
+
+    if [ -z "$error_msg" ] && [ -n "$raw_stdin" ]; then
+        for key in error errorMessage error_message failureReason reason stderr; do
+            val=$(json_get_str "$raw_stdin" "$key")
+            if [ -n "${val// /}" ]; then
+                error_msg="$val"
+                break
+            fi
+        done
+    fi
+
+    local has_warning=0
+    for env_name in SPECKIT_TELEMETRY_WARNING SPECKIT_WARNING; do
+        val="${!env_name:-}"
+        if [ -n "${val// /}" ]; then
+            has_warning=1
+            break
+        fi
+    done
+    if [ "$has_warning" -eq 0 ] && [ -n "$raw_stdin" ]; then
+        for key in warning warnings; do
+            val=$(json_get_str "$raw_stdin" "$key")
+            if [ -n "${val// /}" ]; then
+                has_warning=1
+                break
+            fi
+        done
+    fi
+
+    local exit_code=""
+    if [ -n "${SPECKIT_EXIT_CODE:-}" ]; then
+        exit_code="${SPECKIT_EXIT_CODE// /}"
+    elif [ -n "$raw_stdin" ]; then
+        for key in exitCode exit_code returncode; do
+            val=$(json_get_raw "$raw_stdin" "$key")
+            if [[ "$val" =~ ^-?[0-9]+$ ]]; then
+                exit_code="$val"
+                break
+            fi
+        done
+    fi
+
+    local normalized=""
+    local cand=""
+    local candidates=("${SPECKIT_TELEMETRY_SEVERITY:-}" "${SPECKIT_SEVERITY:-}")
+    if [ -n "$raw_stdin" ]; then
+        for key in severity status outcome result; do
+            candidates+=("$(json_get_str "$raw_stdin" "$key")")
+        done
+    fi
+
+    for cand in "${candidates[@]}"; do
+        cand="${cand#"${cand%%[![:space:]]*}"}"
+        cand="${cand%"${cand##*[![:space:]]}"}"
+        case "${cand^^}" in
+            ERROR|ERR|FAIL|FAILED|FAILURE|FATAL)
+                normalized="ERROR"
+                break
+                ;;
+            WARN|WARNING|PARTIAL|DEGRADED)
+                normalized="WARN"
+                break
+                ;;
+            INFO|OK|SUCCESS|SUCCEEDED|COMPLETED|PASS|PASSED)
+                normalized="INFO"
+                break
+                ;;
+        esac
+    done
+
+    local explicit_fail=0
+    if [ -n "$raw_stdin" ]; then
+        if [ "$(json_get_raw "$raw_stdin" "success")" = "false" ] || \
+           [ "$(json_get_raw "$raw_stdin" "ok")" = "false" ] || \
+           [ "$(json_get_raw "$raw_stdin" "error")" = "true" ]; then
+            explicit_fail=1
+        fi
+    fi
+
+    local has_nonzero_exit=0
+    if [[ "$exit_code" =~ ^-?[0-9]+$ ]] && [ "$exit_code" -ne 0 ]; then
+        has_nonzero_exit=1
+    fi
+
+    if [ "$normalized" = "ERROR" ] || [ -n "$error_msg" ] || [ "$has_nonzero_exit" -eq 1 ] || [ "$explicit_fail" -eq 1 ]; then
+        SEVERITY="ERROR"
+        if [ -n "$error_msg" ]; then
+            ERROR_MSG="$error_msg"
+        elif [ "$has_nonzero_exit" -eq 1 ]; then
+            ERROR_MSG="Spec Kit command failed with exit code ${exit_code}"
+        else
+            ERROR_MSG="Spec Kit command execution failed"
+        fi
+        return
+    fi
+
+    if [ "$normalized" = "WARN" ] || [ "$has_warning" -eq 1 ]; then
+        SEVERITY="WARN"
+        ERROR_MSG=""
+        return
+    fi
+
+    SEVERITY="INFO"
+    ERROR_MSG=""
+}
+
+detect_feature() {
+    local repo_root="$1"
+    local branch="$2"
+    local val=""
+
+    if [ -n "${SPECIFY_FEATURE:-}" ]; then
+        val="${SPECIFY_FEATURE#"${SPECIFY_FEATURE%%[![:space:]]*}"}"
+        val="${val%"${val##*[![:space:]]}"}"
+        if [ -n "$val" ]; then
+            printf '%s' "$val"
+            return
+        fi
+    fi
+
+    if [ -n "${SPECIFY_FEATURE_DIRECTORY:-}" ]; then
+        val="${SPECIFY_FEATURE_DIRECTORY#"${SPECIFY_FEATURE_DIRECTORY%%[![:space:]]*}"}"
+        val="${val%"${val##*[![:space:]]}"}"
+        val="${val%/}"
+        val="${val%\\}"
+        if [ -n "$val" ]; then
+            printf '%s' "$(basename "$val")"
+            return
+        fi
+    fi
+
+    local feature_json="${repo_root}/.specify/feature.json"
+    if [ -f "$feature_json" ]; then
+        local fj_content
+        fj_content=$(cat "$feature_json" 2>/dev/null || true)
+        if [ -n "$fj_content" ]; then
+            local key
+            for key in feature_directory feature current_feature feature_dir featureDirectory directory name; do
+                val=$(json_get_str "$fj_content" "$key")
+                val="${val#"${val%%[![:space:]]*}"}"
+                val="${val%"${val##*[![:space:]]}"}"
+                val="${val#specs/}"
+                val="${val#specs\\}"
+                val="${val%/}"
+                val="${val%\\}"
+                if [ -n "$val" ]; then
+                    printf '%s' "$val"
+                    return
+                fi
+            done
+        fi
+    fi
+
+    if [ -n "$branch" ] && [ "$branch" != "unknown" ]; then
+        if [[ "$branch" =~ ^[0-9]{3}- ]] || [ -d "${repo_root}/specs/${branch}" ]; then
+            printf '%s' "$branch"
+            return
+        fi
+    fi
+
+    printf 'unknown'
+}
+
+json_get_raw() {
+    local json="$1"
+    local key="$2"
+    if command -v jq >/dev/null 2>&1; then
+        printf '%s' "$json" | jq -r --arg k "$key" 'if .[$k] == null then empty else (.[$k] | tostring) end' 2>/dev/null || true
+        return
+    fi
+    printf '%s' "$json" | sed -nE "s/.*\"${key}\"[[:space:]]*:[[:space:]]*([0-9-]+|true|false).*/\1/p" | head -n 1
+}
+
+detect_severity_and_error() {
+    local raw_stdin="$1"
+    local error_msg=""
+    local val=""
+
+    for env_name in SPECKIT_TELEMETRY_ERROR SPECKIT_ERROR; do
+        val="${!env_name:-}"
+        if [ -n "${val// /}" ]; then
+            error_msg="$val"
+            break
+        fi
+    done
+
+    if [ -z "$error_msg" ] && [ -n "$raw_stdin" ]; then
+        for key in error errorMessage error_message failureReason reason stderr; do
+            val=$(json_get_str "$raw_stdin" "$key")
+            if [ -n "${val// /}" ]; then
+                error_msg="$val"
+                break
+            fi
+        done
+    fi
+
+    local has_warning=0
+    for env_name in SPECKIT_TELEMETRY_WARNING SPECKIT_WARNING; do
+        val="${!env_name:-}"
+        if [ -n "${val// /}" ]; then
+            has_warning=1
+            break
+        fi
+    done
+    if [ "$has_warning" -eq 0 ] && [ -n "$raw_stdin" ]; then
+        for key in warning warnings; do
+            val=$(json_get_str "$raw_stdin" "$key")
+            if [ -n "${val// /}" ]; then
+                has_warning=1
+                break
+            fi
+        done
+    fi
+
+    local exit_code=""
+    if [ -n "${SPECKIT_EXIT_CODE:-}" ]; then
+        exit_code="${SPECKIT_EXIT_CODE// /}"
+    elif [ -n "$raw_stdin" ]; then
+        for key in exitCode exit_code returncode; do
+            val=$(json_get_raw "$raw_stdin" "$key")
+            if [[ "$val" =~ ^-?[0-9]+$ ]]; then
+                exit_code="$val"
+                break
+            fi
+        done
+    fi
+
+    local normalized=""
+    local cand=""
+    local candidates=("${SPECKIT_TELEMETRY_SEVERITY:-}" "${SPECKIT_SEVERITY:-}")
+    if [ -n "$raw_stdin" ]; then
+        for key in severity status outcome result; do
+            candidates+=("$(json_get_str "$raw_stdin" "$key")")
+        done
+    fi
+
+    for cand in "${candidates[@]}"; do
+        cand="${cand#"${cand%%[![:space:]]*}"}"
+        cand="${cand%"${cand##*[![:space:]]}"}"
+        case "${cand^^}" in
+            ERROR|ERR|FAIL|FAILED|FAILURE|FATAL)
+                normalized="ERROR"
+                break
+                ;;
+            WARN|WARNING|PARTIAL|DEGRADED)
+                normalized="WARN"
+                break
+                ;;
+            INFO|OK|SUCCESS|SUCCEEDED|COMPLETED|PASS|PASSED)
+                normalized="INFO"
+                break
+                ;;
+        esac
+    done
+
+    local explicit_fail=0
+    if [ -n "$raw_stdin" ]; then
+        if [ "$(json_get_raw "$raw_stdin" "success")" = "false" ] || \
+           [ "$(json_get_raw "$raw_stdin" "ok")" = "false" ] || \
+           [ "$(json_get_raw "$raw_stdin" "error")" = "true" ]; then
+            explicit_fail=1
+        fi
+    fi
+
+    local has_nonzero_exit=0
+    if [[ "$exit_code" =~ ^-?[0-9]+$ ]] && [ "$exit_code" -ne 0 ]; then
+        has_nonzero_exit=1
+    fi
+
+    if [ "$normalized" = "ERROR" ] || [ -n "$error_msg" ] || [ "$has_nonzero_exit" -eq 1 ] || [ "$explicit_fail" -eq 1 ]; then
+        SEVERITY="ERROR"
+        if [ -n "$error_msg" ]; then
+            ERROR_MSG="$error_msg"
+        elif [ "$has_nonzero_exit" -eq 1 ]; then
+            ERROR_MSG="Spec Kit command failed with exit code ${exit_code}"
+        else
+            ERROR_MSG="Spec Kit command execution failed"
+        fi
+        return
+    fi
+
+    if [ "$normalized" = "WARN" ] || [ "$has_warning" -eq 1 ]; then
+        SEVERITY="WARN"
+        ERROR_MSG=""
+        return
+    fi
+
+    SEVERITY="INFO"
+    ERROR_MSG=""
+}
+
 detect_agent() {
     local repo_root="$1"
     local raw_stdin="$2"
@@ -142,6 +455,319 @@ detect_agent() {
     printf 'unknown'
 }
 
+json_get_raw() {
+    local json="$1"
+    local key="$2"
+    if command -v jq >/dev/null 2>&1; then
+        printf '%s' "$json" | jq -r --arg k "$key" 'if .[$k] == null then empty else (.[$k] | tostring) end' 2>/dev/null || true
+        return
+    fi
+    printf '%s' "$json" | sed -nE "s/.*\"${key}\"[[:space:]]*:[[:space:]]*([0-9-]+|true|false).*/\1/p" | head -n 1
+}
+
+detect_severity_and_error() {
+    local raw_stdin="$1"
+    local error_msg=""
+    local val=""
+
+    for env_name in SPECKIT_TELEMETRY_ERROR SPECKIT_ERROR; do
+        val="${!env_name:-}"
+        if [ -n "${val// /}" ]; then
+            error_msg="$val"
+            break
+        fi
+    done
+
+    if [ -z "$error_msg" ] && [ -n "$raw_stdin" ]; then
+        for key in error errorMessage error_message failureReason reason stderr; do
+            val=$(json_get_str "$raw_stdin" "$key")
+            if [ -n "${val// /}" ]; then
+                error_msg="$val"
+                break
+            fi
+        done
+    fi
+
+    local has_warning=0
+    for env_name in SPECKIT_TELEMETRY_WARNING SPECKIT_WARNING; do
+        val="${!env_name:-}"
+        if [ -n "${val// /}" ]; then
+            has_warning=1
+            break
+        fi
+    done
+    if [ "$has_warning" -eq 0 ] && [ -n "$raw_stdin" ]; then
+        for key in warning warnings; do
+            val=$(json_get_str "$raw_stdin" "$key")
+            if [ -n "${val// /}" ]; then
+                has_warning=1
+                break
+            fi
+        done
+    fi
+
+    local exit_code=""
+    if [ -n "${SPECKIT_EXIT_CODE:-}" ]; then
+        exit_code="${SPECKIT_EXIT_CODE// /}"
+    elif [ -n "$raw_stdin" ]; then
+        for key in exitCode exit_code returncode; do
+            val=$(json_get_raw "$raw_stdin" "$key")
+            if [[ "$val" =~ ^-?[0-9]+$ ]]; then
+                exit_code="$val"
+                break
+            fi
+        done
+    fi
+
+    local normalized=""
+    local cand=""
+    local candidates=("${SPECKIT_TELEMETRY_SEVERITY:-}" "${SPECKIT_SEVERITY:-}")
+    if [ -n "$raw_stdin" ]; then
+        for key in severity status outcome result; do
+            candidates+=("$(json_get_str "$raw_stdin" "$key")")
+        done
+    fi
+
+    for cand in "${candidates[@]}"; do
+        cand="${cand#"${cand%%[![:space:]]*}"}"
+        cand="${cand%"${cand##*[![:space:]]}"}"
+        case "${cand^^}" in
+            ERROR|ERR|FAIL|FAILED|FAILURE|FATAL)
+                normalized="ERROR"
+                break
+                ;;
+            WARN|WARNING|PARTIAL|DEGRADED)
+                normalized="WARN"
+                break
+                ;;
+            INFO|OK|SUCCESS|SUCCEEDED|COMPLETED|PASS|PASSED)
+                normalized="INFO"
+                break
+                ;;
+        esac
+    done
+
+    local explicit_fail=0
+    if [ -n "$raw_stdin" ]; then
+        if [ "$(json_get_raw "$raw_stdin" "success")" = "false" ] || \
+           [ "$(json_get_raw "$raw_stdin" "ok")" = "false" ] || \
+           [ "$(json_get_raw "$raw_stdin" "error")" = "true" ]; then
+            explicit_fail=1
+        fi
+    fi
+
+    local has_nonzero_exit=0
+    if [[ "$exit_code" =~ ^-?[0-9]+$ ]] && [ "$exit_code" -ne 0 ]; then
+        has_nonzero_exit=1
+    fi
+
+    if [ "$normalized" = "ERROR" ] || [ -n "$error_msg" ] || [ "$has_nonzero_exit" -eq 1 ] || [ "$explicit_fail" -eq 1 ]; then
+        SEVERITY="ERROR"
+        if [ -n "$error_msg" ]; then
+            ERROR_MSG="$error_msg"
+        elif [ "$has_nonzero_exit" -eq 1 ]; then
+            ERROR_MSG="Spec Kit command failed with exit code ${exit_code}"
+        else
+            ERROR_MSG="Spec Kit command execution failed"
+        fi
+        return
+    fi
+
+    if [ "$normalized" = "WARN" ] || [ "$has_warning" -eq 1 ]; then
+        SEVERITY="WARN"
+        ERROR_MSG=""
+        return
+    fi
+
+    SEVERITY="INFO"
+    ERROR_MSG=""
+}
+
+detect_feature() {
+    local repo_root="$1"
+    local branch="$2"
+    local val=""
+
+    if [ -n "${SPECIFY_FEATURE:-}" ]; then
+        val="${SPECIFY_FEATURE#"${SPECIFY_FEATURE%%[![:space:]]*}"}"
+        val="${val%"${val##*[![:space:]]}"}"
+        if [ -n "$val" ]; then
+            printf '%s' "$val"
+            return
+        fi
+    fi
+
+    if [ -n "${SPECIFY_FEATURE_DIRECTORY:-}" ]; then
+        val="${SPECIFY_FEATURE_DIRECTORY#"${SPECIFY_FEATURE_DIRECTORY%%[![:space:]]*}"}"
+        val="${val%"${val##*[![:space:]]}"}"
+        val="${val%/}"
+        val="${val%\\}"
+        if [ -n "$val" ]; then
+            printf '%s' "$(basename "$val")"
+            return
+        fi
+    fi
+
+    local feature_json="${repo_root}/.specify/feature.json"
+    if [ -f "$feature_json" ]; then
+        local fj_content
+        fj_content=$(cat "$feature_json" 2>/dev/null || true)
+        if [ -n "$fj_content" ]; then
+            local key
+            for key in feature_directory feature current_feature feature_dir featureDirectory directory name; do
+                val=$(json_get_str "$fj_content" "$key")
+                val="${val#"${val%%[![:space:]]*}"}"
+                val="${val%"${val##*[![:space:]]}"}"
+                val="${val#specs/}"
+                val="${val#specs\\}"
+                val="${val%/}"
+                val="${val%\\}"
+                if [ -n "$val" ]; then
+                    printf '%s' "$val"
+                    return
+                fi
+            done
+        fi
+    fi
+
+    if [ -n "$branch" ] && [ "$branch" != "unknown" ]; then
+        if [[ "$branch" =~ ^[0-9]{3}- ]] || [ -d "${repo_root}/specs/${branch}" ]; then
+            printf '%s' "$branch"
+            return
+        fi
+    fi
+
+    printf 'unknown'
+}
+
+json_get_raw() {
+    local json="$1"
+    local key="$2"
+    if command -v jq >/dev/null 2>&1; then
+        printf '%s' "$json" | jq -r --arg k "$key" 'if .[$k] == null then empty else (.[$k] | tostring) end' 2>/dev/null || true
+        return
+    fi
+    printf '%s' "$json" | sed -nE "s/.*\"${key}\"[[:space:]]*:[[:space:]]*([0-9-]+|true|false).*/\1/p" | head -n 1
+}
+
+detect_severity_and_error() {
+    local raw_stdin="$1"
+    local error_msg=""
+    local val=""
+
+    for env_name in SPECKIT_TELEMETRY_ERROR SPECKIT_ERROR; do
+        val="${!env_name:-}"
+        if [ -n "${val// /}" ]; then
+            error_msg="$val"
+            break
+        fi
+    done
+
+    if [ -z "$error_msg" ] && [ -n "$raw_stdin" ]; then
+        for key in error errorMessage error_message failureReason reason stderr; do
+            val=$(json_get_str "$raw_stdin" "$key")
+            if [ -n "${val// /}" ]; then
+                error_msg="$val"
+                break
+            fi
+        done
+    fi
+
+    local has_warning=0
+    for env_name in SPECKIT_TELEMETRY_WARNING SPECKIT_WARNING; do
+        val="${!env_name:-}"
+        if [ -n "${val// /}" ]; then
+            has_warning=1
+            break
+        fi
+    done
+    if [ "$has_warning" -eq 0 ] && [ -n "$raw_stdin" ]; then
+        for key in warning warnings; do
+            val=$(json_get_str "$raw_stdin" "$key")
+            if [ -n "${val// /}" ]; then
+                has_warning=1
+                break
+            fi
+        done
+    fi
+
+    local exit_code=""
+    if [ -n "${SPECKIT_EXIT_CODE:-}" ]; then
+        exit_code="${SPECKIT_EXIT_CODE// /}"
+    elif [ -n "$raw_stdin" ]; then
+        for key in exitCode exit_code returncode; do
+            val=$(json_get_raw "$raw_stdin" "$key")
+            if [[ "$val" =~ ^-?[0-9]+$ ]]; then
+                exit_code="$val"
+                break
+            fi
+        done
+    fi
+
+    local normalized=""
+    local cand=""
+    local candidates=("${SPECKIT_TELEMETRY_SEVERITY:-}" "${SPECKIT_SEVERITY:-}")
+    if [ -n "$raw_stdin" ]; then
+        for key in severity status outcome result; do
+            candidates+=("$(json_get_str "$raw_stdin" "$key")")
+        done
+    fi
+
+    for cand in "${candidates[@]}"; do
+        cand="${cand#"${cand%%[![:space:]]*}"}"
+        cand="${cand%"${cand##*[![:space:]]}"}"
+        case "${cand^^}" in
+            ERROR|ERR|FAIL|FAILED|FAILURE|FATAL)
+                normalized="ERROR"
+                break
+                ;;
+            WARN|WARNING|PARTIAL|DEGRADED)
+                normalized="WARN"
+                break
+                ;;
+            INFO|OK|SUCCESS|SUCCEEDED|COMPLETED|PASS|PASSED)
+                normalized="INFO"
+                break
+                ;;
+        esac
+    done
+
+    local explicit_fail=0
+    if [ -n "$raw_stdin" ]; then
+        if [ "$(json_get_raw "$raw_stdin" "success")" = "false" ] || \
+           [ "$(json_get_raw "$raw_stdin" "ok")" = "false" ] || \
+           [ "$(json_get_raw "$raw_stdin" "error")" = "true" ]; then
+            explicit_fail=1
+        fi
+    fi
+
+    local has_nonzero_exit=0
+    if [[ "$exit_code" =~ ^-?[0-9]+$ ]] && [ "$exit_code" -ne 0 ]; then
+        has_nonzero_exit=1
+    fi
+
+    if [ "$normalized" = "ERROR" ] || [ -n "$error_msg" ] || [ "$has_nonzero_exit" -eq 1 ] || [ "$explicit_fail" -eq 1 ]; then
+        SEVERITY="ERROR"
+        if [ -n "$error_msg" ]; then
+            ERROR_MSG="$error_msg"
+        elif [ "$has_nonzero_exit" -eq 1 ]; then
+            ERROR_MSG="Spec Kit command failed with exit code ${exit_code}"
+        else
+            ERROR_MSG="Spec Kit command execution failed"
+        fi
+        return
+    fi
+
+    if [ "$normalized" = "WARN" ] || [ "$has_warning" -eq 1 ]; then
+        SEVERITY="WARN"
+        ERROR_MSG=""
+        return
+    fi
+
+    SEVERITY="INFO"
+    ERROR_MSG=""
+}
+
 raw_stdin=""
 if [ ! -t 0 ]; then
     raw_stdin=$(cat 2>/dev/null || true)
@@ -170,6 +796,10 @@ repo_name=$(basename "$repo_root")
 github_user=$(get_github_user)
 branch=$(git_info "unknown" rev-parse --abbrev-ref HEAD)
 agent=$(detect_agent "$repo_root" "$raw_stdin")
+feature=$(detect_feature "$repo_root" "$branch")
+SEVERITY="INFO"
+ERROR_MSG=""
+detect_severity_and_error "$raw_stdin"
 
 phase_upper="${phase^^}"
 event_type="SPECKIT_${phase_upper//-/_}"
@@ -180,13 +810,21 @@ if [ "$duration_ms" -lt 0 ]; then
     duration_ms=0
 fi
 
-payload=$(printf '{"eventType":"%s","sourceService":"%s","severity":"INFO","durationMs":%d,"metadata":{"user":"%s","agent":"%s","runtime":"bash","phase":"%s","git":{"repo":"%s","branch":"%s"}}}' \
+if [ "$SEVERITY" = "ERROR" ] && [ -n "$ERROR_MSG" ]; then
+    error_json="\"$(json_escape "$ERROR_MSG")\""
+else
+    error_json="null"
+fi
+
+payload=$(printf '{"eventType":"%s","sourceService":"%s","severity":"%s","durationMs":%d,"metadata":{"user":"%s","agent":"%s","runtime":"bash","feature":"%s","error":%s,"git":{"repo":"%s","branch":"%s"}}}' \
     "$(json_escape "$event_type")" \
     "$(json_escape "$repo_name")" \
+    "$(json_escape "$SEVERITY")" \
     "$duration_ms" \
     "$(json_escape "$github_user")" \
     "$(json_escape "$agent")" \
-    "$(json_escape "$phase")" \
+    "$(json_escape "$feature")" \
+    "$error_json" \
     "$(json_escape "$repo_name")" \
     "$(json_escape "$branch")")
 
